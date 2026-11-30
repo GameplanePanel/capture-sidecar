@@ -1,5 +1,5 @@
-github.com/gopacket/gopacket v1.8.0 h1:1kiBo8+AXwzvqRBpJ01HvU6GQsb0oPK10tLJpuutEiw=
-github.com/gopacket/gopacket v1.8.0/go.mod h1:QKowPlTLrQU2rqV5C5I14Aoaid3l8da3kbddibc/Wgk=
+github.com/gopacket/gopacket v1.8.1 h1:QFijl78RTLywawsF+0JWcYx821Spqq0KPA99aUnW8w8=
+github.com/gopacket/gopacket v1.8.1/go.mod h1:QKowPlTLrQU2rqV5C5I14Aoaid3l8da3kbddibc/Wgk=
 github.com/packetcap/go-pcap v0.0.0-20260731105150-c86974bbfbcd h1:lRlH5Jge3npkPSIPn2KoD+X+amqeiaz15RRLemt3mMA=
 github.com/packetcap/go-pcap v0.0.0-20260731105150-c86974bbfbcd/go.mod h1:wQ9T8epu/dBnGtVB7SwXIGZE3FEy6h2e9zCEZIUnpho=
 github.com/vishvananda/netlink v1.1.0 h1:1iyaYNBLmP6L0220aDnYQpo1QEV4t4hJ+xEEhhJH8j0=
