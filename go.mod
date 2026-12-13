@@ -5,6 +5,6 @@ go 1.27.0
 require (
 	github.com/gopacket/gopacket v1.8.1
 	github.com/packetcap/go-pcap v0.0.0-20260731105150-c86974bbfbcd
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 )
