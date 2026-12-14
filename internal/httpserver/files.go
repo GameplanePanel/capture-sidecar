@@ -26,7 +26,7 @@ import (
 // future caller that forgets to validate). captureDataDir itself is cleaned
 // once in NewServer, so both sides of the comparison are in the same form.
 func (s *Server) captureFilePath(id string) string {
-	candidate := filepath.Clean(filepath.Join(s.captureDataDir, fmt.Sprintf("capture-%s.pcapng", id)))
+	candidate := filepath.Clean(filepath.Join(s.captureDataDir, captureFileName(id)))
 	if candidate != s.captureDataDir && !strings.HasPrefix(candidate, s.captureDataDir+string(os.PathSeparator)) {
 		// Every id reaching here was already validated by validCaptureID, so
 		// this is unreachable in practice; treat it as a programmer error
@@ -38,16 +38,14 @@ func (s *Server) captureFilePath(id string) string {
 
 // HandleDownload handles GET /captures/{id}/file requests to download PCAPNG.
 func (s *Server) HandleDownload(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !validCaptureID(id) {
-		http.Error(w, "capture id required", http.StatusBadRequest)
+	id, ok := captureIDFromPath(w, r)
+	if !ok {
 		return
 	}
 	// A caller that sends identity headers gets the same identity check as the
 	// bound route. This mirrors HandleDelete.
 	if hasControlIdentity(r) {
-		r.SetPathValue("serverUID", r.Header.Get("X-Gameplane-Server-UID"))
-		r.SetPathValue("captureUID", r.Header.Get("X-Gameplane-Capture-UID"))
+		bindIdentityFromHeaders(r)
 		s.HandleBoundDownload(w, r)
 		return
 	}
@@ -95,7 +93,7 @@ func (s *Server) HandleDownload(w http.ResponseWriter, r *http.Request) {
 // servePCAP sends a finished capture file as a download named
 // capture-<id>.pcapng.
 func servePCAP(w http.ResponseWriter, r *http.Request, id string, modTime time.Time, file io.ReadSeeker) {
-	name := fmt.Sprintf("capture-%s.pcapng", id)
+	name := captureFileName(id)
 	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
 
@@ -108,17 +106,15 @@ func servePCAP(w http.ResponseWriter, r *http.Request, id string, modTime time.T
 
 // HandleDelete handles DELETE /captures/{id} requests to delete a capture file.
 func (s *Server) HandleDelete(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !validCaptureID(id) {
-		http.Error(w, "capture id required", http.StatusBadRequest)
+	id, ok := captureIDFromPath(w, r)
+	if !ok {
 		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if hasControlIdentity(r) {
-		r.SetPathValue("serverUID", r.Header.Get("X-Gameplane-Server-UID"))
-		r.SetPathValue("captureUID", r.Header.Get("X-Gameplane-Capture-UID"))
+		bindIdentityFromHeaders(r)
 		if !s.matchCaptureIdentity(r) {
 			http.NotFound(w, r)
 			return

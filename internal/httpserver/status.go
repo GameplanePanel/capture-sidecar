@@ -10,9 +10,8 @@ import (
 
 // HandleStatus handles GET /captures/{id}/status requests for capture state.
 func (s *Server) HandleStatus(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !validCaptureID(id) {
-		http.Error(w, "capture id required", http.StatusBadRequest)
+	id, ok := captureIDFromPath(w, r)
+	if !ok {
 		return
 	}
 

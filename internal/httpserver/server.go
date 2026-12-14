@@ -142,9 +142,7 @@ func NewServer(ctx context.Context, captureDataDir string, budgetBytes int64, se
 // chi-style `{id}:start` suffix used elsewhere in this project is invalid
 // here - and no test that calls the handler functions directly can catch it.
 func (s *Server) Routes(mw func(http.Handler) http.Handler) *http.ServeMux {
-	if mw == nil {
-		mw = func(next http.Handler) http.Handler { return next }
-	}
+	mw = orPassthrough(mw)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", HandleHealthz)
 	mux.Handle("POST /captures/{id}/start", mw(http.HandlerFunc(s.HandleStart)))
@@ -180,6 +178,26 @@ func HandleHealthz(w http.ResponseWriter, _ *http.Request) {
 // using it to build a path under captureDataDir.
 func validCaptureID(id string) bool {
 	return captureIDPattern.MatchString(id)
+}
+
+// captureIDFromPath returns the request's {id} path value. When it is not a
+// valid capture id it answers 400 itself and returns ok == false.
+func captureIDFromPath(w http.ResponseWriter, r *http.Request) (id string, ok bool) {
+	id = r.PathValue("id")
+	if !validCaptureID(id) {
+		http.Error(w, "capture id required", http.StatusBadRequest)
+		return "", false
+	}
+	return id, true
+}
+
+// orPassthrough returns mw, or a middleware that changes nothing when mw is
+// nil (tests build the routers without the mTLS middleware).
+func orPassthrough(mw func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	if mw == nil {
+		return func(next http.Handler) http.Handler { return next }
+	}
+	return mw
 }
 
 // maxControlBody bounds the JSON body of a start or stop control request.

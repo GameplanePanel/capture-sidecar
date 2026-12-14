@@ -32,7 +32,7 @@ import (
 // even though it will be overwritten rather than accumulate once the retry
 // succeeds.
 func retainedCaptureBytes(dir string) (int64, error) {
-	matches, err := filepath.Glob(filepath.Join(dir, "capture-*.pcapng"))
+	matches, err := filepath.Glob(filepath.Join(dir, captureFileName("*")))
 	if err != nil {
 		return 0, fmt.Errorf("glob capture files in %s: %w", dir, err)
 	}
@@ -78,9 +78,8 @@ func (s *Server) newCaptureContext(_ context.Context) (context.Context, context.
 
 // HandleStart handles POST /captures/{id}/start requests to begin capturing.
 func (s *Server) HandleStart(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !validCaptureID(id) {
-		http.Error(w, "capture id required", http.StatusBadRequest)
+	id, ok := captureIDFromPath(w, r)
+	if !ok {
 		return
 	}
 

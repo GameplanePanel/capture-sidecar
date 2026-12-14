@@ -92,9 +92,8 @@ func (s *Server) finish(id string, target *captureState, reason string, failure 
 
 // HandleStop handles POST /captures/{id}/stop requests to end a capture.
 func (s *Server) HandleStop(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !validCaptureID(id) {
-		http.Error(w, "capture id required", http.StatusBadRequest)
+	id, ok := captureIDFromPath(w, r)
+	if !ok {
 		return
 	}
 
@@ -138,12 +137,7 @@ func (s *Server) HandleStop(w http.ResponseWriter, r *http.Request) {
 	// and immediately polls never observes a terminal response while a packet
 	// write is still in flight. Bounded, because WriteTimeout is unset on this
 	// server: an unbounded wait on a stuck read loop would hang forever.
-	select {
-	case <-state.done:
-	case <-time.After(stopDrainTimeout):
-		slog.Warn("capture goroutine did not exit before the stop deadline",
-			"id", id, "timeout", stopDrainTimeout)
-	}
+	waitForCaptureExit(state, "capture goroutine did not exit before the stop deadline")
 
 	snap := state.snapshot()
 	slog.Info("capture stopped", "id", id, "reason", snap.stoppingReason, "status", snap.status)
@@ -184,11 +178,18 @@ func (s *Server) FinalizeCurrentCapture() {
 		// Wait for the capture goroutine to fully exit, honoring the stop drain
 		// timeout to avoid hanging if the goroutine is stuck. Log if it times out
 		// so the operator knows the capture may be truncated.
-		select {
-		case <-state.done:
-		case <-time.After(stopDrainTimeout):
-			slog.Warn("capture goroutine did not exit before finalization deadline",
-				"id", state.id, "timeout", stopDrainTimeout)
-		}
+		waitForCaptureExit(state, "capture goroutine did not exit before finalization deadline")
+	}
+}
+
+// waitForCaptureExit waits for a finished capture's packet goroutine to exit,
+// for at most stopDrainTimeout, and logs warning (with the capture id) when it
+// does not. The bound matters because WriteTimeout is unset on this server: an
+// unbounded wait on a stuck read loop would hang its caller forever.
+func waitForCaptureExit(state *captureState, warning string) {
+	select {
+	case <-state.done:
+	case <-time.After(stopDrainTimeout):
+		slog.Warn(warning, "id", state.id, "timeout", stopDrainTimeout)
 	}
 }
