@@ -60,7 +60,7 @@ func TestCaptureIDFromPath(t *testing.T) {
 		{strings.Repeat("a", 65), false},
 	} {
 		t.Run(test.id, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodGet, "/captures/x/status", nil)
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/captures/x/status", nil)
 			r.SetPathValue("id", test.id)
 			rr := httptest.NewRecorder()
 			id, ok := captureIDFromPath(rr, r)
@@ -81,7 +81,7 @@ func TestOrPassthrough(t *testing.T) {
 	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
 
 	rr := httptest.NewRecorder()
-	orPassthrough(nil)(inner).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	orPassthrough(nil)(inner).ServeHTTP(rr, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
 	if rr.Code != http.StatusTeapot {
 		t.Fatalf("nil middleware: code = %d, want the inner handler's %d", rr.Code, http.StatusTeapot)
 	}
@@ -90,14 +90,14 @@ func TestOrPassthrough(t *testing.T) {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
 	}
 	rr = httptest.NewRecorder()
-	orPassthrough(deny)(inner).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	orPassthrough(deny)(inner).ServeHTTP(rr, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("given middleware: code = %d, want %d", rr.Code, http.StatusUnauthorized)
 	}
 }
 
 func TestBindIdentityFromHeaders(t *testing.T) {
-	r := httptest.NewRequest(http.MethodGet, "/captures/cap-1/file", nil)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/captures/cap-1/file", nil)
 	r.Header.Set(headerServerUID, "server-uid")
 	r.Header.Set(headerCaptureUID, "capture-uid")
 	bindIdentityFromHeaders(r)
@@ -111,13 +111,13 @@ func TestBindIdentityFromHeaders(t *testing.T) {
 
 func TestHasControlIdentity(t *testing.T) {
 	for _, header := range []string{headerServerUID, headerCaptureUID} {
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 		r.Header.Set(header, "")
 		if !hasControlIdentity(r) {
 			t.Errorf("hasControlIdentity with only %s (empty) = false, want true", header)
 		}
 	}
-	if hasControlIdentity(httptest.NewRequest(http.MethodGet, "/", nil)) {
+	if hasControlIdentity(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)) {
 		t.Error("hasControlIdentity without headers = true, want false")
 	}
 }
