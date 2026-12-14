@@ -27,6 +27,39 @@ var capturePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // The separate artifact server reads finalized files through the dedicated PVC group.
 const artifactMode os.FileMode = 0o640
 
+// Limits a node capture request must stay within (see Config.Validate).
+const (
+	maxFilterLength    = 1024
+	maxDurationSeconds = 3600
+	maxSizeBytes       = 900 * 1024 * 1024
+)
+
+const (
+	// captureInterface is the interface captured inside the target pod's
+	// network namespace: game pods have exactly one pod-network interface.
+	captureInterface = "eth0"
+
+	// identityCheckInterval is how often a running capture re-checks that the
+	// target process still belongs to the selected pod and container.
+	identityCheckInterval = 250 * time.Millisecond
+)
+
+// Result status values. The artifact server serves a capture file only when
+// its result reads StatusCompleted.
+const (
+	StatusCompleted = "completed"
+	StatusFailed    = "failed"
+)
+
+// Messages a failed Result carries. They are fixed strings on purpose: the
+// result is served to the dashboard, so it never echoes raw error text.
+const (
+	msgSourceFailed    = "packet source failed"
+	msgWriteFailed     = "capture write failed"
+	msgIdentityChanged = "target container identity changed"
+	msgFinalizeFailed  = "capture finalization failed"
+)
+
 // Config contains immutable identities copied from live Kubernetes objects.
 type Config struct {
 	ServerUID       string `json:"serverUID"`
@@ -42,10 +75,27 @@ type Config struct {
 
 // Validate rejects unsupported runtimes, unconstrained captures and paths.
 func (c Config) Validate() error {
-	if !identityPattern.MatchString(c.ServerUID) || !identityPattern.MatchString(c.CaptureUID) || !capturePattern.MatchString(c.CaptureID) || !podPattern.MatchString(c.PodUID) || !containerPattern.MatchString(c.ContainerID) || c.Node == "" || c.Filter == "" || len(c.Filter) > 1024 || c.DurationSeconds < 1 || c.DurationSeconds > 3600 || c.MaxSizeBytes < 1 || c.MaxSizeBytes > 900*1024*1024 {
+	if !c.validIdentity() || !c.validLimits() {
 		return errors.New("invalid node capture identity, runtime, filter or limits")
 	}
 	return nil
+}
+
+// validIdentity checks every UID and runtime identity against its pattern.
+func (c Config) validIdentity() bool {
+	return identityPattern.MatchString(c.ServerUID) &&
+		identityPattern.MatchString(c.CaptureUID) &&
+		capturePattern.MatchString(c.CaptureID) &&
+		podPattern.MatchString(c.PodUID) &&
+		containerPattern.MatchString(c.ContainerID) &&
+		c.Node != ""
+}
+
+// validLimits checks the filter and the duration and size bounds.
+func (c Config) validLimits() bool {
+	return c.Filter != "" && len(c.Filter) <= maxFilterLength &&
+		c.DurationSeconds >= 1 && c.DurationSeconds <= maxDurationSeconds &&
+		c.MaxSizeBytes >= 1 && c.MaxSizeBytes <= maxSizeBytes
 }
 
 // Result is written atomically only after the PCAP has been closed.
@@ -59,6 +109,8 @@ type Result struct {
 	Message        string `json:"message"`
 }
 
+// matchesCgroup reports whether a /proc/<pid>/cgroup body places the process
+// in the given pod's container, for both the cgroupfs and systemd layouts.
 func matchesCgroup(body, pod, id string) bool {
 	for _, line := range strings.Split(body, "\n") {
 		parts := strings.SplitN(line, ":", 3)
@@ -75,6 +127,8 @@ func matchesCgroup(body, pod, id string) bool {
 	return false
 }
 
+// targetProcess pins one host process of the target container: its /proc
+// directory and its network namespace, kept open for the capture's lifetime.
 type targetProcess struct {
 	root      *os.Root
 	namespace *os.File
@@ -82,14 +136,18 @@ type targetProcess struct {
 }
 
 func (t *targetProcess) close() { _ = t.namespace.Close(); _ = t.root.Close() }
+
+// verify re-reads the pinned process's cgroup and fails when it no longer
+// belongs to the target pod and container (the PID was reused).
 func (t *targetProcess) verify() error {
 	body, err := t.root.ReadFile("cgroup")
 	if err != nil || !matchesCgroup(string(body), t.pod, t.id) {
-		return errors.New("target container identity changed")
+		return errors.New(msgIdentityChanged)
 	}
 	return nil
 }
 
+// findTarget scans /proc for a process of the configured container.
 func findTarget(c Config) (*targetProcess, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -130,6 +188,8 @@ func findTarget(c Config) (*targetProcess, error) {
 	return nil, errors.New("containerd target process not found on selected node")
 }
 
+// source opens the AF_PACKET source inside the target's network namespace,
+// on a dedicated OS thread that is never handed back to the Go scheduler.
 func (t *targetProcess) source(filter string) (capture.PacketSource, error) {
 	type opened struct {
 		s   capture.PacketSource
@@ -153,7 +213,7 @@ func (t *targetProcess) source(filter string) (capture.PacketSource, error) {
 			done <- opened{err: err}
 			return
 		}
-		s, err := capture.NewAFPacketSource("eth0", 0, filter)
+		s, err := capture.NewAFPacketSource(captureInterface, 0, filter)
 		done <- opened{s: s, err: err}
 	}()
 	r := <-done
@@ -179,6 +239,9 @@ func Run(ctx context.Context, c Config, dir string) error {
 	return runCapture(ctx, c, dir, source, target.verify)
 }
 
+// runCapture reserves the capture's identity file, records packets until the
+// duration, size limit, cancellation or an identity change ends the capture,
+// then publishes the result file atomically.
 func runCapture(ctx context.Context, c Config, dir string, source capture.PacketSource, verify func() error) error {
 	identity, err := json.Marshal(map[string]string{"serverUID": c.ServerUID, "captureUID": c.CaptureUID})
 	if err != nil {
@@ -213,7 +276,7 @@ func runCapture(ctx context.Context, c Config, dir string, source capture.Packet
 	defer cancel()
 	identityChanged := make(chan struct{}, 1)
 	go func() {
-		ticker := time.NewTicker(250 * time.Millisecond)
+		ticker := time.NewTicker(identityCheckInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -228,37 +291,37 @@ func runCapture(ctx context.Context, c Config, dir string, source capture.Packet
 			}
 		}
 	}()
-	result := Result{ServerUID: c.ServerUID, CaptureUID: c.CaptureUID, CaptureID: c.CaptureID, Status: "completed"}
+	result := Result{ServerUID: c.ServerUID, CaptureUID: c.CaptureUID, CaptureID: c.CaptureID, Status: StatusCompleted}
 	for {
 		packet, err := source.ReadPacket(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
-				result.Status = "failed"
-				result.Message = "packet source failed"
+				result.Status = StatusFailed
+				result.Message = msgSourceFailed
 			}
 			break
 		}
 		if err := writer.WritePacket(packet); err != nil {
 			if !errors.Is(err, capture.ErrLimitReached) {
-				result.Status = "failed"
-				result.Message = "capture write failed"
+				result.Status = StatusFailed
+				result.Message = msgWriteFailed
 			}
 			break
 		}
 	}
 	select {
 	case <-identityChanged:
-		result.Status = "failed"
-		result.Message = "target container identity changed"
+		result.Status = StatusFailed
+		result.Message = msgIdentityChanged
 	default:
 	}
 	if verify() != nil {
-		result.Status = "failed"
-		result.Message = "target container identity changed"
+		result.Status = StatusFailed
+		result.Message = msgIdentityChanged
 	}
 	if err := writer.Close(); err != nil {
-		result.Status = "failed"
-		result.Message = "capture finalization failed"
+		result.Status = StatusFailed
+		result.Message = msgFinalizeFailed
 	}
 	result.PacketsWritten = writer.PacketsWritten()
 	result.BytesWritten = writer.BytesWritten()

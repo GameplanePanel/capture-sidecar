@@ -31,9 +31,29 @@ import (
 // Version is overridden at build time via -ldflags (see Dockerfile).
 var Version = "dev"
 
-// shutdownTimeout bounds the graceful drain on SIGTERM. An in-flight capture
-// download may legitimately still be streaming when the pod is torn down.
-const shutdownTimeout = 30 * time.Second
+const (
+	// shutdownTimeout bounds the graceful drain on SIGTERM. An in-flight
+	// capture download may legitimately still be streaming when the pod is
+	// torn down.
+	shutdownTimeout = 30 * time.Second
+
+	// readHeaderTimeout guards against slow-header connections holding the
+	// server open indefinitely (gosec G112).
+	readHeaderTimeout = 10 * time.Second
+
+	// readTimeout bounds how long reading a full request (headers + body) may
+	// take. Every request body handled here is a small JSON control message,
+	// so this is safe to bound tightly.
+	readTimeout = 30 * time.Second
+)
+
+// Default mTLS file paths: the per-GameServer `agent-tls` Secret is mounted
+// at /etc/tls. TLS_CERT_FILE, TLS_KEY_FILE and TLS_CA_FILE override them.
+const (
+	defaultCertFile = "/etc/tls/tls.crt"
+	defaultKeyFile  = "/etc/tls/tls.key"
+	defaultCAFile   = "/etc/tls/ca.crt"
+)
 
 // listenAddr and captureDataDir match the port and the captures volume
 // mount in the operator's Pod specs.
@@ -60,6 +80,25 @@ func envOrDefault(name, fallback string) string {
 	return fallback
 }
 
+// volumeBudgetFromEnv reads CAPTURE_VOLUME_BUDGET_BYTES. The operator sets it
+// on the capture ephemeral container (see buildCaptureEphemeralContainer in
+// operator/internal/controller/gameserver_controller.go), derived from the
+// "captures" emptyDir's own SizeLimit so the two can't drift apart (F-187).
+// Unset falls back to defaultVolumeBudgetBytes; an unparsable or non-positive
+// value logs an error and falls back too.
+func volumeBudgetFromEnv() int64 {
+	v := os.Getenv("CAPTURE_VOLUME_BUDGET_BYTES")
+	if v == "" {
+		return defaultVolumeBudgetBytes
+	}
+	parsed, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || parsed <= 0 {
+		slog.Error("invalid CAPTURE_VOLUME_BUDGET_BYTES, using default", "value", v, "default", defaultVolumeBudgetBytes)
+		return defaultVolumeBudgetBytes
+	}
+	return parsed
+}
+
 func main() {
 	// TLS_CERT_FILE/TLS_KEY_FILE/TLS_CA_FILE are the env vars specs.md
 	// documents as required, and the ones buildCaptureEphemeralContainer
@@ -67,26 +106,13 @@ func main() {
 	// on the ephemeral container (F-188). The listen address and capture
 	// directory are fixed: the operator's Pod specs mount /tmp/captures and
 	// expose port 9091.
-	certFile := envOrDefault("TLS_CERT_FILE", "/etc/tls/tls.crt")
-	keyFile := envOrDefault("TLS_KEY_FILE", "/etc/tls/tls.key")
-	caFile := envOrDefault("TLS_CA_FILE", "/etc/tls/ca.crt")
+	certFile := envOrDefault("TLS_CERT_FILE", defaultCertFile)
+	keyFile := envOrDefault("TLS_KEY_FILE", defaultKeyFile)
+	caFile := envOrDefault("TLS_CA_FILE", defaultCAFile)
 	nodeWorker := flag.Bool("node-worker", false, "Run one operator-bound node diagnostic capture and exit")
 	artifactOnly := flag.Bool("artifacts-only", false, "Serve completed node capture artifacts without capture controls")
 
-	// The operator sets CAPTURE_VOLUME_BUDGET_BYTES on the capture ephemeral
-	// container (see buildCaptureEphemeralContainer in
-	// operator/internal/controller/gameserver_controller.go), derived from
-	// the "captures" emptyDir's own SizeLimit so the two can't drift apart
-	// (F-187). Unset or invalid falls back to defaultVolumeBudgetBytes.
-	volumeBudgetBytes := defaultVolumeBudgetBytes
-	if v := os.Getenv("CAPTURE_VOLUME_BUDGET_BYTES"); v != "" {
-		parsed, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || parsed <= 0 {
-			slog.Error("invalid CAPTURE_VOLUME_BUDGET_BYTES, using default", "value", v, "default", defaultVolumeBudgetBytes)
-		} else {
-			volumeBudgetBytes = parsed
-		}
-	}
+	volumeBudgetBytes := volumeBudgetFromEnv()
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -130,16 +156,11 @@ func main() {
 	}
 
 	server := &http.Server{
-		Addr:      listenAddr,
-		Handler:   mux,
-		TLSConfig: tlsConfig,
-		// ReadHeaderTimeout guards against slow-header connections holding the
-		// server open indefinitely (gosec G112).
-		ReadHeaderTimeout: 10 * time.Second,
-		// ReadTimeout bounds how long reading a full request (headers + body)
-		// may take. Every request body handled here is a small JSON control
-		// message, so this is safe to bound tightly.
-		ReadTimeout: 30 * time.Second,
+		Addr:              listenAddr,
+		Handler:           mux,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
 		// WriteTimeout is deliberately left unset (zero == no limit): capture
 		// file downloads can be multi-GiB and legitimately take far longer to
 		// stream than any fixed response deadline would allow.

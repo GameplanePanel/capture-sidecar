@@ -3,6 +3,7 @@ package httpserver
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -13,17 +14,78 @@ import (
 	"time"
 )
 
+// captureUIDPattern bounds a Kubernetes UID (GameServer or NetworkCapture)
+// before it is compared with, or written into, a capture's identity file.
 var captureUIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,128}$`)
 
 var errCaptureIdentityBudget = errors.New("capture identity retention budget reached")
 
+// Headers that bind a legacy stop, status, download or delete request on
+// /captures/{id} to one GameServer and one NetworkCapture, the same pair the
+// /v1/targets routes carry in their path. A start carries the pair in its
+// JSON body instead.
+const (
+	headerServerUID  = "X-Gameplane-Server-UID"
+	headerCaptureUID = "X-Gameplane-Capture-UID"
+)
+
+const (
+	// maxIdentityFileBytes bounds how much of an identity file is read. The
+	// file holds two UIDs as JSON, so anything larger is not ours.
+	maxIdentityFileBytes = 1024
+
+	// tombstoneMaxAge is how long a file-less identity (a tombstone left by
+	// HandleBoundDelete) is kept: seven days, the CRD's maximum retention.
+	tombstoneMaxAge = 7 * 24 * time.Hour
+
+	// maxIdentityFiles caps the identity files kept on the capture volume, so
+	// a long-lived pod cannot exhaust its inodes with tiny metadata files.
+	maxIdentityFiles = 4096
+)
+
+// Every file on the capture volume is named capture-<id><suffix>.
+const (
+	captureFilePrefix  = "capture-"
+	pcapFileSuffix     = ".pcapng"
+	identityFileSuffix = ".identity.json"
+	resultFileSuffix   = ".result.json"
+)
+
+// captureFileName is the basename of a capture's PCAPNG file. It is also the
+// file name a download is offered under.
+func captureFileName(id string) string { return captureFilePrefix + id + pcapFileSuffix }
+
+// identityFileName is the basename of a capture's identity file: the
+// GameServer and NetworkCapture UIDs the capture was started for.
+func identityFileName(id string) string { return captureFilePrefix + id + identityFileSuffix }
+
+// resultFileName is the basename of a node worker's result file, written
+// once the worker has closed its PCAPNG (see nodecapture.Result).
+func resultFileName(id string) string { return captureFilePrefix + id + resultFileSuffix }
+
+var errFileTooLarge = errors.New("file exceeds its size limit")
+
+// readLimited reads all of r, failing when it holds more than limit bytes.
+// It reads one byte past the limit to tell "exactly limit" from "larger".
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read: %w", err)
+	}
+	if int64(len(raw)) > limit {
+		return nil, errFileTooLarge
+	}
+	return raw, nil
+}
+
+// captureIdentity is the JSON body of a capture's identity file.
 type captureIdentity struct {
 	ServerUID  string `json:"serverUID"`
 	CaptureUID string `json:"captureUID"`
 }
 
 func (s *Server) captureIdentityPath(id string) string {
-	return filepath.Join(s.captureDataDir, "capture-"+id+".identity.json")
+	return filepath.Join(s.captureDataDir, identityFileName(id))
 }
 
 func (s *Server) validStartIdentity(req startRequest) bool {
@@ -123,13 +185,13 @@ func (s *Server) matchCaptureIdentity(r *http.Request) bool {
 		return false
 	}
 	id, serverUID, captureUID := r.PathValue("id"), r.PathValue("serverUID"), r.PathValue("captureUID")
-	file, err := s.openCaptureRegular("capture-" + id + ".identity.json")
+	file, err := s.openCaptureRegular(identityFileName(id))
 	if err != nil {
 		return false
 	}
 	defer func() { _ = file.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(file, 1025))
-	if err != nil || len(raw) > 1024 {
+	raw, err := readLimited(file, maxIdentityFileBytes)
+	if err != nil {
 		return false
 	}
 	var identity captureIdentity
@@ -145,8 +207,8 @@ func (s *Server) captureDataAbsent(id string) bool {
 		return false
 	}
 	defer func() { _ = root.Close() }()
-	for _, suffix := range []string{".identity.json", ".pcapng"} {
-		if _, err := root.Lstat("capture-" + id + suffix); !errors.Is(err, fs.ErrNotExist) {
+	for _, name := range []string{identityFileName(id), captureFileName(id)} {
+		if _, err := root.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
 			return false
 		}
 	}
@@ -168,7 +230,7 @@ func (s *Server) HandleBoundDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "capture is still running", http.StatusConflict)
 		return
 	}
-	file, err := s.openCaptureRegular("capture-" + id + ".pcapng")
+	file, err := s.openCaptureRegular(captureFileName(id))
 	s.mu.Unlock()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -222,15 +284,28 @@ func (s *Server) HandleBoundDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// hasControlIdentity reports whether a legacy control request carries either
+// identity header. A request that sends one must pass the identity check.
 func hasControlIdentity(r *http.Request) bool {
-	return len(r.Header.Values("X-Gameplane-Server-UID")) > 0 || len(r.Header.Values("X-Gameplane-Capture-UID")) > 0
+	return len(r.Header.Values(headerServerUID)) > 0 || len(r.Header.Values(headerCaptureUID)) > 0
 }
 
+// bindIdentityFromHeaders copies a legacy request's identity headers into the
+// path values the bound /v1/targets handlers read, so a legacy download or
+// delete that sends them gets exactly the bound route's identity check.
+func bindIdentityFromHeaders(r *http.Request) {
+	r.SetPathValue("serverUID", r.Header.Get(headerServerUID))
+	r.SetPathValue("captureUID", r.Header.Get(headerCaptureUID))
+}
+
+// controlIdentityMatches reports whether state is the capture a legacy
+// control request names. Without identity headers any known capture matches;
+// with them, both UIDs must be valid and equal the capture's own.
 func (s *Server) controlIdentityMatches(r *http.Request, state *captureState) bool {
 	if !hasControlIdentity(r) {
 		return state != nil
 	}
-	serverUID, captureUID := r.Header.Get("X-Gameplane-Server-UID"), r.Header.Get("X-Gameplane-Capture-UID")
+	serverUID, captureUID := r.Header.Get(headerServerUID), r.Header.Get(headerCaptureUID)
 	return state != nil && captureUIDPattern.MatchString(serverUID) && captureUIDPattern.MatchString(captureUID) && serverUID == s.serverUID && state.serverUID == serverUID && state.captureUID == captureUID
 }
 
@@ -247,17 +322,17 @@ func (s *Server) captureBusyLocked(id string) bool {
 	return state != nil && state.snapshot().status == statusRunning
 }
 
-// Seven days is the CRD's maximum retention. Only file-less tombstones older
-// than that window are reclaimed; live PCAP bindings remain immutable. Cap the
-// tiny metadata files as well, so a long-lived pod cannot exhaust its inodes.
+// pruneCaptureTombstones reclaims file-less identity tombstones older than
+// tombstoneMaxAge; live PCAP bindings remain immutable. It then refuses a new
+// binding once maxIdentityFiles identity files remain.
 func (s *Server) pruneCaptureTombstones() error {
-	paths, err := filepath.Glob(filepath.Join(s.captureDataDir, "capture-*.identity.json"))
+	paths, err := filepath.Glob(filepath.Join(s.captureDataDir, identityFileName("*")))
 	if err != nil {
 		return err
 	}
 	remaining := 0
 	for _, path := range paths {
-		id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "capture-"), ".identity.json")
+		id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), captureFilePrefix), identityFileSuffix)
 		if !validCaptureID(id) {
 			continue
 		}
@@ -266,7 +341,7 @@ func (s *Server) pruneCaptureTombstones() error {
 			return err
 		}
 		_, fileErr := os.Lstat(s.captureFilePath(id))
-		if info.Mode().IsRegular() && time.Since(info.ModTime()) > 7*24*time.Hour && errors.Is(fileErr, fs.ErrNotExist) {
+		if info.Mode().IsRegular() && time.Since(info.ModTime()) > tombstoneMaxAge && errors.Is(fileErr, fs.ErrNotExist) {
 			if err := os.Remove(path); err != nil {
 				return err
 			}
@@ -274,7 +349,7 @@ func (s *Server) pruneCaptureTombstones() error {
 			remaining++
 		}
 	}
-	if remaining >= 4096 {
+	if remaining >= maxIdentityFiles {
 		return errCaptureIdentityBudget
 	}
 	return nil
