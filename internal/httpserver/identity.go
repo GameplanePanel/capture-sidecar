@@ -20,9 +20,10 @@ var captureUIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,128}$`)
 
 var errCaptureIdentityBudget = errors.New("capture identity retention budget reached")
 
-// Headers that bind a legacy control request (start/stop/status/download/
-// delete on /captures/{id}) to one GameServer and one NetworkCapture, the
-// same pair the /v1/targets routes carry in their path.
+// Headers that bind a legacy stop, status, download or delete request on
+// /captures/{id} to one GameServer and one NetworkCapture, the same pair the
+// /v1/targets routes carry in their path. A start carries the pair in its
+// JSON body instead.
 const (
 	headerServerUID  = "X-Gameplane-Server-UID"
 	headerCaptureUID = "X-Gameplane-Capture-UID"

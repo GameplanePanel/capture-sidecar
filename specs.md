@@ -187,10 +187,10 @@ All three paths are mounted from the pre-existing `agent-tls` Secret that every 
 | `/captures/{id}/file` | GET | Download the completed PCAPNG file |
 | `/captures/{id}` | DELETE | Delete a finished capture's backing file (204 on success or if already absent, 409 if the capture is still running); called by the API's `captureDelete` handler (F-261) and by the operator's retention reconciler |
 | `/v1/targets/{serverUID}/captures/{id}/uids/{captureUID}/file` | GET | Download a finished capture bound to this GameServer and NetworkCapture UID (404 on any identity mismatch, 409 while running, 410 once the file is gone) |
-| `/v1/targets/{serverUID}/captures/{id}/uids/{captureUID}/file` | DELETE | Remove a bound capture's file and keep its identity as a tombstone (204, also on retries for the same UIDs; 410 only when both identity and file are absent) |
+| `/v1/targets/{serverUID}/captures/{id}/uids/{captureUID}/file` | DELETE | Remove a bound capture's file and keep its identity as a tombstone (204, also on retries for the same UIDs; 409 while running; 410 only when both identity and file are absent) |
 | `/healthz` | GET | Liveness check; not wrapped in the mTLS middleware at the mux level, but unreachable without a client certificate regardless — see `HandleHealthz`'s doc comment (F-193). Nothing calls this route today, since ephemeral containers cannot be probed. |
 
-The legacy `start`, `stop`, `status`, `file` and `DELETE` routes accept optional `X-Gameplane-Server-UID` and `X-Gameplane-Capture-UID` headers; a request that sends either gets the same identity check as the bound routes. With `--artifacts-only`, only `GET /healthz`, `GET /captures/{id}/status` (identity headers required) and the two `/v1/targets` routes exist, and a download is served only once the node worker's result reads `completed`.
+The legacy `stop`, `status`, `file` and `DELETE` routes accept optional `X-Gameplane-Server-UID` and `X-Gameplane-Capture-UID` headers (a start carries the same pair as `serverUID`/`captureUID` in its body). A `file` or `DELETE` request that sends either header gets exactly the bound route's check against the identity file; `stop` and `status` compare the headers with the capture's in-memory state. With `--artifacts-only`, only `GET /healthz`, `GET /captures/{id}/status` (identity headers required) and the two `/v1/targets` routes exist, and a download is served only once the node worker's result reads `completed`.
 
 **Error responses** are plain text (e.g., `invalid filter: <syntax error>`, `capture 'cap-...' not found`), matching the codebase convention in `api/internal/httperr/httperr.go`.
 
@@ -239,7 +239,7 @@ The legacy `start`, `stop`, `status`, `file` and `DELETE` routes accept optional
 
 ### Packet Processing
 
-1. Each packet that passes the filter is written to the PCAPNG file; the writer then checks the size and duration limits.
+1. For each packet that passes the filter, the writer first checks the duration limit (a packet past the deadline is not written), writes the packet, then checks the size limit (the packet that crosses it is kept).
 2. On a limit: the packet loop stops and the capture is finalized as `completed` with the limit's reason.
 3. On the duration timer or an explicit stop request: the capture's context is cancelled and it is finalized at once.
 4. On a read or write failure: the capture is finalized as `failed` (`disk_full` for `ENOSPC`, else `error`).
