@@ -30,6 +30,15 @@ const (
 	// to observe cancellation.
 	stopDrainTimeout = 5 * time.Second
 
+	// stillFinalizingMessage is the 503 body of a stop that found another
+	// path still flushing the capture file after stopDrainTimeout. The
+	// operator matches it (operator/internal/controller, isCaptureStillFinalizingError)
+	// to retry the stop instead of completing the capture.
+	stillFinalizingMessage = "capture is still finalizing"
+
+	// stopRetryAfterSeconds is the Retry-After of that 503.
+	stopRetryAfterSeconds = 1
+
 	// maxCompletedRetained bounds the number of finished captures whose
 	// terminal state is kept in memory for status/stop replay. Only one
 	// capture runs at a time and the retention reconciler deletes the files,

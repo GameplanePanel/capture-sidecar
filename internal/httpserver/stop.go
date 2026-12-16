@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -132,8 +133,15 @@ func (s *Server) HandleStop(w http.ResponseWriter, r *http.Request) {
 		}
 		// Another path may still be flushing this capture (a concurrent
 		// stop, the timer or the packet goroutine): wait for it to publish
-		// the terminal state, so a stop never answers "running".
-		waitForCaptureFinished(state, "capture was not finalized before the stop deadline")
+		// the terminal state, so a stop never answers "running". A flush that
+		// outlasts the wait gets 503 rather than a 200 carrying "running", so
+		// a caller never takes an unclosed file for a stopped capture and
+		// retries instead.
+		if !waitForCaptureFinished(state, "capture was not finalized before the stop deadline") {
+			w.Header().Set("Retry-After", strconv.Itoa(stopRetryAfterSeconds))
+			http.Error(w, stillFinalizingMessage, http.StatusServiceUnavailable)
+			return
+		}
 		writeStopResponse(w, state)
 		return
 	}
@@ -173,7 +181,9 @@ func writeStopResponse(w http.ResponseWriter, state *captureState) {
 // another path (the duration timer, the packet goroutine) has already begun
 // to finish, whose writer may still be flushing: either way it waits until
 // the PCAPNG file is closed and the packet goroutine has exited, so the
-// process never exits with a truncated, unreadable file.
+// process never exits with a truncated, unreadable file. The wait for the
+// file has no bound of its own: exiting mid-flush is exactly what it
+// prevents, and the pod's termination grace period still caps it.
 // Called after server.Shutdown, so no request can start a new capture or stop
 // the one being finalized.
 func (s *Server) FinalizeCurrentCapture() {
@@ -190,19 +200,27 @@ func (s *Server) FinalizeCurrentCapture() {
 	// A no-op when another path already owns the finish: target matches on
 	// pointer identity, and finish is idempotent.
 	s.finish("", state, reasonUserRequested, nil)
-	// Both waits honor stopDrainTimeout so shutdown never hangs; each logs
-	// when it times out so the operator knows the capture may be truncated.
-	waitForCaptureFinished(state, "capture was not finalized before the shutdown deadline")
+	// Wait for the file to be closed however long the flush takes, warning
+	// every stopDrainTimeout. The packet goroutine wait stays bounded: once
+	// the file is closed, a stuck read loop cannot truncate it.
+	for {
+		if waitForCaptureFinished(state, "capture file still flushing at shutdown; waiting") {
+			break
+		}
+	}
 	waitForCaptureExit(state, "capture goroutine did not exit before finalization deadline")
 }
 
 // waitForCaptureFinished waits for finish to publish a capture's terminal
-// state, for at most stopDrainTimeout, and logs warning when it does not.
-func waitForCaptureFinished(state *captureState, warning string) {
+// state, for at most stopDrainTimeout. It reports whether the state was
+// published, and logs warning when it was not.
+func waitForCaptureFinished(state *captureState, warning string) bool {
 	select {
 	case <-state.finished:
+		return true
 	case <-time.After(stopDrainTimeout):
 		slog.Warn(warning, "id", state.id, "timeout", stopDrainTimeout)
+		return false
 	}
 }
 

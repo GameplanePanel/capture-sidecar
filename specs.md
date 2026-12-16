@@ -251,8 +251,8 @@ The legacy `stop`, `status`, `file` and `DELETE` routes accept optional `X-Gamep
 
 - On any stop (explicit `stop`, limit, timer, failure): close the writer (flush all blocks), then publish the terminal status, so an observer that sees a non-`running` status always finds a closed file.
 - On disk full (`ENOSPC`, usually at the final flush): mark the capture `failed` / `disk_full` and keep the partial file downloadable (see "Edge Cases").
-- A stop that arrives while another path is still finalizing the same capture (a concurrent stop, the timer or the packet loop) waits for that path, up to 5 s, and answers with the terminal state, never `running`.
-- On SIGTERM: drain HTTP for up to 30 s, then finalize the running capture (`FinalizeCurrentCapture`) so its file is valid. A capture another path is already finalizing is waited for (up to 5 s) rather than skipped, so the process never exits mid-flush.
+- A stop that arrives while another path is still finalizing the same capture (a concurrent stop, the timer or the packet loop) waits for that path, up to 5 s, and answers with the terminal state, never `running`. If the file is still being flushed after 5 s it answers `503` with `Retry-After: 1` and the body `capture is still finalizing`; the operator retries the stop rather than completing the capture.
+- On SIGTERM: drain HTTP for up to 30 s, then finalize the running capture (`FinalizeCurrentCapture`) so its file is valid. A capture another path is already finalizing is waited for until its file is closed (warning every 5 s; the pod's termination grace period is the only bound) rather than skipped, so the process never exits mid-flush.
 - On sidecar crash: the partial file is left on disk; the operator detects the missing sidecar and marks the capture `failed`.
 
 ## Key Invariants (Design)
