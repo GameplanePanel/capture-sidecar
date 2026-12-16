@@ -24,8 +24,14 @@ type captureState struct {
 
 	writer capture.PacketWriter
 	cancel context.CancelFunc
-	done   chan struct{}
-	timer  *time.Timer
+	// done is closed when the packet goroutine exits.
+	done chan struct{}
+	// finished is closed by finish once the writer is closed and the terminal
+	// state is published, so a second stop or a shutdown that loses the race
+	// to another finish path can wait for that path instead of returning
+	// while the file is still being flushed.
+	finished chan struct{}
+	timer    *time.Timer
 
 	// mu guards the mutable fields below. finish writes them from whichever
 	// path ends the capture (the duration timer, the packet-reading goroutine,

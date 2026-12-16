@@ -86,6 +86,7 @@ func (s *Server) finish(id string, target *captureState, reason string, failure 
 		s.finishingCapture = nil
 	}
 	s.mu.Unlock()
+	close(state.finished)
 
 	return state, true
 }
@@ -129,6 +130,10 @@ func (s *Server) HandleStop(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("capture '%s' not found", id), http.StatusNotFound)
 			return
 		}
+		// Another path may still be flushing this capture (a concurrent
+		// stop, the timer or the packet goroutine): wait for it to publish
+		// the terminal state, so a stop never answers "running".
+		waitForCaptureFinished(state, "capture was not finalized before the stop deadline")
 		writeStopResponse(w, state)
 		return
 	}
@@ -164,21 +169,40 @@ func writeStopResponse(w http.ResponseWriter, state *captureState) {
 }
 
 // FinalizeCurrentCapture finalizes an in-flight capture on server shutdown.
-// If there is a currently-running capture, it stops the capture, closes the
-// writer to finalize the PCAPNG file, and moves it into the completed set.
-// Called after server.Shutdown to ensure the capture is properly finalized
-// instead of leaving the PCAPNG file truncated and unreadable.
+// It covers both a running capture, which it stops itself, and one that
+// another path (the duration timer, the packet goroutine) has already begun
+// to finish, whose writer may still be flushing: either way it waits until
+// the PCAPNG file is closed and the packet goroutine has exited, so the
+// process never exits with a truncated, unreadable file.
+// Called after server.Shutdown, so no request can start a new capture or stop
+// the one being finalized.
 func (s *Server) FinalizeCurrentCapture() {
 	s.mu.Lock()
 	state := s.currentCapture
+	if state == nil {
+		state = s.finishingCapture
+	}
 	s.mu.Unlock()
 
-	if state != nil {
-		s.finish("", state, reasonUserRequested, nil)
-		// Wait for the capture goroutine to fully exit, honoring the stop drain
-		// timeout to avoid hanging if the goroutine is stuck. Log if it times out
-		// so the operator knows the capture may be truncated.
-		waitForCaptureExit(state, "capture goroutine did not exit before finalization deadline")
+	if state == nil {
+		return
+	}
+	// A no-op when another path already owns the finish: target matches on
+	// pointer identity, and finish is idempotent.
+	s.finish("", state, reasonUserRequested, nil)
+	// Both waits honor stopDrainTimeout so shutdown never hangs; each logs
+	// when it times out so the operator knows the capture may be truncated.
+	waitForCaptureFinished(state, "capture was not finalized before the shutdown deadline")
+	waitForCaptureExit(state, "capture goroutine did not exit before finalization deadline")
+}
+
+// waitForCaptureFinished waits for finish to publish a capture's terminal
+// state, for at most stopDrainTimeout, and logs warning when it does not.
+func waitForCaptureFinished(state *captureState, warning string) {
+	select {
+	case <-state.finished:
+	case <-time.After(stopDrainTimeout):
+		slog.Warn(warning, "id", state.id, "timeout", stopDrainTimeout)
 	}
 }
 

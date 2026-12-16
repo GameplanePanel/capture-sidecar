@@ -229,6 +229,7 @@ func (s *Server) HandleStart(w http.ResponseWriter, r *http.Request) {
 		writer:          writer,
 		cancel:          cancel,
 		done:            make(chan struct{}),
+		finished:        make(chan struct{}),
 		status:          statusRunning,
 	}
 	s.currentCapture = state

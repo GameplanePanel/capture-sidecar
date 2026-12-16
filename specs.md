@@ -100,6 +100,9 @@ capture-sidecar/
 │   │   ├── filter.go              # BPF filter compilation and validation via go-pcap
 │   │   ├── writer.go              # PCAPNG writing via pcapgo.NgWriter; size/duration/disk-full limits
 │   │   └── *_test.go
+│   ├── capturefile/
+│   │   ├── capturefile.go         # capture volume file names, shared by the HTTP server and the node worker
+│   │   └── *_test.go
 │   ├── httpserver/
 │   │   ├── server.go              # Server, NewServer, Routes, /healthz, capture id validation, shared constants
 │   │   ├── state.go               # per-capture state, snapshots, bounded finished-capture history
@@ -108,7 +111,7 @@ capture-sidecar/
 │   │   ├── stop.go                # finish (terminal state), POST stop, shutdown finalization
 │   │   ├── status.go              # GET status
 │   │   ├── files.go               # GET file, DELETE, capture file path containment
-│   │   ├── identity.go            # identity files, bound /v1/targets routes, tombstones, file-name helpers
+│   │   ├── identity.go            # identity files, bound /v1/targets routes, tombstones
 │   │   ├── artifacts.go           # --artifacts-only routes for node worker results
 │   │   └── *_test.go
 │   └── nodecapture/
@@ -248,7 +251,8 @@ The legacy `stop`, `status`, `file` and `DELETE` routes accept optional `X-Gamep
 
 - On any stop (explicit `stop`, limit, timer, failure): close the writer (flush all blocks), then publish the terminal status, so an observer that sees a non-`running` status always finds a closed file.
 - On disk full (`ENOSPC`, usually at the final flush): mark the capture `failed` / `disk_full` and keep the partial file downloadable (see "Edge Cases").
-- On SIGTERM: drain HTTP for up to 30 s, then finalize any running capture (`FinalizeCurrentCapture`) so its file is valid.
+- A stop that arrives while another path is still finalizing the same capture (a concurrent stop, the timer or the packet loop) waits for that path, up to 5 s, and answers with the terminal state, never `running`.
+- On SIGTERM: drain HTTP for up to 30 s, then finalize the running capture (`FinalizeCurrentCapture`) so its file is valid. A capture another path is already finalizing is waited for (up to 5 s) rather than skipped, so the process never exits mid-flush.
 - On sidecar crash: the partial file is left on disk; the operator detects the missing sidecar and marks the capture `failed`.
 
 ## Key Invariants (Design)
