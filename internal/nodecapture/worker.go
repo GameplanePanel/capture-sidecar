@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/GameplanePanel/gameplane/capture-sidecar/internal/capture"
+	"github.com/GameplanePanel/gameplane/capture-sidecar/internal/capturefile"
 	"golang.org/x/sys/unix"
 )
 
@@ -252,7 +253,7 @@ func runCapture(ctx context.Context, c Config, dir string, source capture.Packet
 		return fmt.Errorf("open capture output directory: %w", err)
 	}
 	defer func() { _ = output.Close() }()
-	identityName := "capture-" + c.CaptureID + ".identity.json"
+	identityName := capturefile.IdentityName(c.CaptureID)
 	f, err := output.OpenFile(identityName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("reserve capture identity: %w", err)
@@ -268,7 +269,7 @@ func runCapture(ctx context.Context, c Config, dir string, source capture.Packet
 	if err = output.Chmod(identityName, artifactMode); err != nil {
 		return err
 	}
-	writer, err := capture.NewWriter(filepath.Join(dir, "capture-"+c.CaptureID+".pcapng"), c.DurationSeconds, c.MaxSizeBytes, 0, c.Filter)
+	writer, err := capture.NewWriter(filepath.Join(dir, capturefile.PCAPName(c.CaptureID)), c.DurationSeconds, c.MaxSizeBytes, 0, c.Filter)
 	if err != nil {
 		return err
 	}
@@ -325,14 +326,14 @@ func runCapture(ctx context.Context, c Config, dir string, source capture.Packet
 	}
 	result.PacketsWritten = writer.PacketsWritten()
 	result.BytesWritten = writer.BytesWritten()
-	if err := output.Chmod("capture-"+c.CaptureID+".pcapng", artifactMode); err != nil {
+	if err := output.Chmod(capturefile.PCAPName(c.CaptureID), artifactMode); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}
-	path := "capture-" + c.CaptureID + ".result.json"
+	path := capturefile.ResultName(c.CaptureID)
 	if err := output.WriteFile(path+".tmp", raw, artifactMode); err != nil {
 		return err
 	}
