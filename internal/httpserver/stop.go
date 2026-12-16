@@ -203,11 +203,7 @@ func (s *Server) FinalizeCurrentCapture() {
 	// Wait for the file to be closed however long the flush takes, warning
 	// every stopDrainTimeout. The packet goroutine wait stays bounded: once
 	// the file is closed, a stuck read loop cannot truncate it.
-	for {
-		if waitForCaptureFinished(state, "capture file still flushing at shutdown; waiting") {
-			break
-		}
-	}
+	waitForCaptureClosed(state)
 	waitForCaptureExit(state, "capture goroutine did not exit before finalization deadline")
 }
 
@@ -221,6 +217,20 @@ func waitForCaptureFinished(state *captureState, warning string) bool {
 	case <-time.After(stopDrainTimeout):
 		slog.Warn(warning, "id", state.id, "timeout", stopDrainTimeout)
 		return false
+	}
+}
+
+// waitForCaptureClosed waits, with no bound, for finish to publish a
+// capture's terminal state (so its file is closed), warning every
+// stopDrainTimeout while it is still flushing.
+func waitForCaptureClosed(state *captureState) {
+	for {
+		select {
+		case <-state.finished:
+			return
+		case <-time.After(stopDrainTimeout):
+			slog.Warn("capture file still flushing at shutdown; waiting", "id", state.id, "waited", stopDrainTimeout)
+		}
 	}
 }
 
