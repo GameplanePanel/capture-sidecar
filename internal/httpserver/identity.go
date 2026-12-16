@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/GameplanePanel/gameplane/capture-sidecar/internal/capturefile"
 )
 
 // captureUIDPattern bounds a Kubernetes UID (GameServer or NetworkCapture)
@@ -43,25 +45,13 @@ const (
 	maxIdentityFiles = 4096
 )
 
-// Every file on the capture volume is named capture-<id><suffix>.
-const (
-	captureFilePrefix  = "capture-"
-	pcapFileSuffix     = ".pcapng"
-	identityFileSuffix = ".identity.json"
-	resultFileSuffix   = ".result.json"
+// File names on the capture volume come from internal/capturefile, which the
+// node worker shares, so the two writers of the volume cannot drift apart.
+var (
+	captureFileName  = capturefile.PCAPName
+	identityFileName = capturefile.IdentityName
+	resultFileName   = capturefile.ResultName
 )
-
-// captureFileName is the basename of a capture's PCAPNG file. It is also the
-// file name a download is offered under.
-func captureFileName(id string) string { return captureFilePrefix + id + pcapFileSuffix }
-
-// identityFileName is the basename of a capture's identity file: the
-// GameServer and NetworkCapture UIDs the capture was started for.
-func identityFileName(id string) string { return captureFilePrefix + id + identityFileSuffix }
-
-// resultFileName is the basename of a node worker's result file, written
-// once the worker has closed its PCAPNG (see nodecapture.Result).
-func resultFileName(id string) string { return captureFilePrefix + id + resultFileSuffix }
 
 var errFileTooLarge = errors.New("file exceeds its size limit")
 
@@ -332,7 +322,7 @@ func (s *Server) pruneCaptureTombstones() error {
 	}
 	remaining := 0
 	for _, path := range paths {
-		id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), captureFilePrefix), identityFileSuffix)
+		id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), capturefile.Prefix), capturefile.IdentitySuffix)
 		if !validCaptureID(id) {
 			continue
 		}
