@@ -9,11 +9,11 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
-	"regexp"
 	"sync"
 	"time"
 
 	"github.com/GameplanePanel/gameplane/capture-sidecar/internal/capture"
+	"github.com/GameplanePanel/gameplane/capture-sidecar/internal/capturefile"
 )
 
 const (
@@ -21,7 +21,7 @@ const (
 	// Game pods have exactly one pod-network interface, so this is fixed
 	// rather than request-configurable; the PCAPNG file's interface block
 	// documents it under this name (see capture.NewWriter).
-	captureInterface = "eth0"
+	captureInterface = capture.InterfaceName
 
 	// stopDrainTimeout bounds how long HandleStop waits for the packet-reading
 	// goroutine to exit. WriteTimeout is deliberately unset on this server so
@@ -56,20 +56,15 @@ const (
 	statusFailed    = "failed"
 )
 
-// Stopping reasons reported in `stoppingReason`. The size- and duration-limit
-// reasons are produced by capture.Writer itself and read back through
-// LimitReason, so they are deliberately not duplicated here.
+// Stopping reasons reported in `stoppingReason`. The duration and disk-full
+// reasons reuse capture.Writer's values so the two cannot drift; the size
+// reason is only ever produced by the writer.
 const (
 	reasonUserRequested = "user_requested"
-	reasonMaxDuration   = "max_duration_reached"
-	reasonDiskFull      = "disk_full"
+	reasonMaxDuration   = capture.LimitReasonDurationReached
+	reasonDiskFull      = capture.LimitReasonDiskFull
 	reasonError         = "error"
 )
-
-// captureIDPattern bounds a capture id to a conservative charset before it is
-// ever used to build a filesystem path. Ids are operator-generated
-// (`cap-<hex>`), so nothing exotic has any business reaching the filesystem.
-var captureIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // Server manages the capture control plane.
 type Server struct {
@@ -186,7 +181,7 @@ func HandleHealthz(w http.ResponseWriter, _ *http.Request) {
 // component. Every handler validates the {id} path value with this before
 // using it to build a path under captureDataDir.
 func validCaptureID(id string) bool {
-	return captureIDPattern.MatchString(id)
+	return capturefile.ValidID(id)
 }
 
 // captureIDFromPath returns the request's {id} path value. When it is not a

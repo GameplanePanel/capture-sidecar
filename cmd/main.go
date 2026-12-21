@@ -8,6 +8,10 @@
 // The sidecar is injected only when spec.capture.enabled = true on the
 // GameServer; the capture emptyDir volume is pre-provisioned on all game
 // pods (see contracts/capture-sidecar.md for full details).
+//
+// With --node-worker it instead runs one node diagnostic capture and exits.
+// With --artifacts-only it serves finished node capture files, with no capture
+// controls.
 package main
 
 import (
