@@ -2,7 +2,7 @@
 
 > This repository is checked out as the `capture-sidecar/` submodule of [GameplanePanel/Gameplane](https://github.com/GameplanePanel/Gameplane). Paths such as `docs/`, `operator/`, `api/`, `charts/` and `web/` below refer to that repository.
 
-**Status:** pre-v1 (Gameplane v0.6.1), implementation complete  
+**Status:** pre-v1 (Gameplane v0.6.3), implementation complete  
 **Module / command:** `github.com/GameplanePanel/gameplane/capture-sidecar`  
 **Dependencies (current):** stdlib + external libraries for packet capture and filtering (github.com/gopacket/gopacket, github.com/packetcap/go-pcap, golang.org/x/net, golang.org/x/sys); versions in `go.mod`
 
@@ -13,23 +13,29 @@
 The image also contains `/capture-tool` without file capabilities. Its
 `--node-worker` mode accepts only an operator-generated JSON identity tuple
 (GameServer/NetworkCapture/Pod UIDs, node, exact containerd ID), filter and
-bounded limits. It discovers a process through exact Pod/container cgroup
-matching, pins proc/network namespace descriptors, verifies cgroups immediately
-before/after setns on a dedicated locked OS thread, then opens an eth0 AF_PACKET
-socket. The locked thread exits; it is never returned to the thread pool.
-Ongoing identity checks cancel capture, including idle packet streams. No host
-PID/path, socket, mount or Kubernetes token is supplied. Linux/containerd,
-systemd/cgroupfs paths are supported; other runtimes and host networking fail.
+bounded limits. It finds the container's processes by exact Pod/container cgroup
+match and pins the oldest one (earliest start time, lowest PID on a tie), which
+is the container's main process; game pods share one PID namespace, so "PID 1"
+is the pause container and cannot be used. A short-lived exec probe or `kubectl
+exec` child is therefore not chosen, and a process that exits during the scan is
+skipped. It pins proc/network namespace descriptors, verifies cgroups
+immediately before/after setns on a dedicated locked OS thread, then opens an
+eth0 AF_PACKET socket. The locked thread exits; it is never returned to the
+thread pool. Ongoing identity checks cancel capture, including idle packet
+streams. No host PID/path, socket, mount or Kubernetes token is supplied.
+Linux/containerd, systemd/cgroupfs paths are supported; other runtimes and host
+networking fail.
 
-PCAP, identity and atomically published result files are group-readable only
-after finalization. A separate nonroot `--artifacts-only` process exposes
+The identity file is group-readable as soon as it is reserved, before any packet
+is written; the PCAP and the atomically published result file are group-readable
+only after finalization. A separate nonroot `--artifacts-only` process exposes
 UID-bound download/delete and header-bound status, never start/stop/raw socket
 operations. The controller removes the privileged Job/Pods before publishing
 completion. SIGTERM finalizes a partial capture; changed identity publishes a
 failed result. Host capability blast radius remains node-wide despite the
 per-server authorization and exact target selection.
 
-Optional packet capture sidecar injected into game pods to record network traffic for protocol reverse-engineering. The sidecar will use AF_PACKET live capture to collect packets matching a BPF filter expression, write them to a PCAPNG file on a pre-provisioned emptyDir volume, and expose a mTLS-authenticated HTTP control endpoint (`:9091`) for the operator and API to start/stop/monitor captures and download the resulting files.
+Optional packet capture sidecar injected into game pods to record network traffic for protocol reverse-engineering. The sidecar uses AF_PACKET live capture to collect packets matching a BPF filter expression, write them to a PCAPNG file on a pre-provisioned emptyDir volume, and expose a mTLS-authenticated HTTP control endpoint (`:9091`) for the operator and API to start/stop/monitor captures and download the resulting files.
 
 > **Current state:** Full implementation with AF_PACKET socket handling, PCAPNG writing, BPF filter compilation, mTLS authentication, and HTTP control endpoint. Real dependencies (gopacket, go-pcap) are pinned in go.mod. Unit tests for capture, filter, writer, and handlers are co-located with their implementations. TTL-based expiry reconciliation (`NetworkCaptureReconciler.expireCapture`, `operator/internal/controller/networkcapture_controller.go`) and the dashboard UI (`web/src/components/CaptureWidget.tsx`, `web/src/routes/tabs/settings/NetworkCapture.tsx`) are both implemented — see "Planned" below for the one remaining gap (F-190).
 
@@ -101,7 +107,7 @@ capture-sidecar/
 │   │   ├── writer.go              # PCAPNG writing via pcapgo.NgWriter; size/duration/disk-full limits
 │   │   └── *_test.go
 │   ├── capturefile/
-│   │   ├── capturefile.go         # capture volume file names, shared by the HTTP server and the node worker
+│   │   ├── capturefile.go         # capture volume file names and capture id check, shared by the HTTP server and the node worker
 │   │   └── *_test.go
 │   ├── httpserver/
 │   │   ├── server.go              # Server, NewServer, Routes, /healthz, capture id validation, shared constants
@@ -130,7 +136,7 @@ All packages have co-located tests that run without root, `CAP_NET_RAW` or a rea
 
 **`internal/capture/filter.go`**: Compiles BPF filter expressions via github.com/packetcap/go-pcap/filter into bytecode instructions. Validates filter syntax before capture starts (defense-in-depth, complementing API-tier validation). Rejects the protocol and non-protocol qualifiers go-pcap parses but does not implement (`portrange`, `less`, `greater`, `broadcast`, `multicast`, and the unsupported protocol keywords), since go-pcap compiles them to a keep-everything program or silently reads them as a port test. A program with no reachable drop verdict (`canDrop`) is also rejected, as a structural backstop for any future qualifier go-pcap ignores inside an `or`.
 
-**`internal/capture/writer.go`**: Writes captured packets to PCAPNG files via gopacket/pcapgo.NgWriter. Enforces hard size and duration limits (stops immediately when either is reached). Detects disk-full conditions (`ENOSPC`) and stops the capture, marking it `failed`/`disk_full`; the partial file is kept and stays downloadable (see "Edge Cases" below). Produces valid PCAPNG files readable by `tcpdump`, Wireshark, and other third-party tools. The capture file is created with mode `0600` (owner-only) and opened with `O_NOFOLLOW`, so a symlink planted at the path is never followed; callers may widen the mode after finalization.
+**`internal/capture/writer.go`**: Writes captured packets to PCAPNG files via gopacket/pcapgo.NgWriter. Enforces hard size and duration limits (stops immediately when either is reached). Detects disk-full conditions (`ENOSPC`) and stops the capture, marking it `failed`/`disk_full`; the partial file is kept and stays downloadable (see "Edge Cases" below). Produces valid PCAPNG files readable by `tcpdump`, Wireshark, and other third-party tools. The capture file is created with mode `0600` (owner-only) and opened with `O_NOFOLLOW`, so a symlink planted at the path is never followed; callers may widen the mode after finalization. A capture file whose header cannot be written is removed, not left behind.
 
 **`internal/httpserver`**: The `:9091` control plane, split by concern (see the layout above). `Routes` registers the legacy capture routes and the UID-bound `/v1/targets` routes (see Endpoints below). `HandleStart` also enforces the volume budget (F-187): before opening a packet source, it sums the bytes of every retained `capture-*.pcapng` file already on `captureDataDir` (`retainedCaptureBytes`) and refuses the start with `507 Insufficient Storage` if that total plus the requested `maxSizeBytes` would exceed `Server.budgetBytes`. A file already deleted (expired, in this system, means deleted by the operator's retention reconciler, or removed by `HandleDelete` when the API deletes its CR — F-261) is simply absent from that sum. `budgetBytes` of `0` disables the check (tests only; see `CAPTURE_VOLUME_BUDGET_BYTES` below). Identity files are capped at 4096 per volume (`maxIdentityFiles`, 507 beyond that), and file-less tombstones older than seven days (`tombstoneMaxAge`) are pruned on each start.
 
@@ -237,7 +243,7 @@ The legacy `stop`, `status`, `file` and `DELETE` routes accept optional `X-Gamep
 3. Refuse with 409 while another capture is running or still finalizing; refuse with 507 when the volume budget would be exceeded.
 4. Open the AF_PACKET source with the compiled filter (500 if that fails, so a capture that cannot record never reports `running`).
 5. Prune old tombstones and check the name: an existing identity file means the name is retained (409), and the identity file cap gives 507. A bound start (with `captureUID`) also refuses an existing PCAP of that name and writes `capture-<id>.identity.json` atomically.
-6. Create the PCAPNG file at `/tmp/captures/capture-<id>.pcapng`.
+6. Create the PCAPNG file at `/tmp/captures/capture-<id>.pcapng`. A file whose header cannot be written is removed.
 7. Publish the capture as current, arm the max-duration timer, start the packet loop in its own goroutine, and return HTTP 200 with status `running`.
 
 ### Packet Processing
@@ -283,7 +289,7 @@ This section describes verified behavior in `internal/capture/writer.go` and `in
 
 ### ENOSPC / disk-full handling
 
-`pcapgo.NgWriter` buffers writes through an internal 4096-byte `bufio.Writer` (`pcapgo/ngwrite.go`: `NewNgWriterInterface` calls `bufio.NewWriter(w)`). This means a full disk usually does **not** surface from `WritePacket` — small packets accumulate in that buffer, and a write to the real underlying file only happens once the buffer fills or `Flush`/`Close` runs. `Writer.Close` calls the PCAPNG writer's `Flush()`; if that fails with an error wrapping `syscall.ENOSPC` (checked with `errors.Is`, so it matches whether the error arrives bare or wrapped the way real file-write errors are, e.g. inside `*fs.PathError`), `Close` sets `limitReached = true` and `limitReason = LimitReasonDiskFull` (`"disk_full"`) before returning the error. `WritePacket`'s own write path performs the identical ENOSPC check, covering the case where a packet's write happens to trigger the bufio buffer's internal flush.
+`pcapgo.NgWriter` buffers writes through an internal 4096-byte `bufio.Writer` (`pcapgo/ngwrite.go`: `NewNgWriterInterface` calls `bufio.NewWriter(w)`). This means a full disk usually does **not** surface from `WritePacket` — small packets accumulate in that buffer, and a write to the real underlying file only happens once the buffer fills or `Flush`/`Close` runs. `Writer.Close` calls the PCAPNG writer's `Flush()`; if that fails with an error wrapping `syscall.ENOSPC` (checked with `errors.Is`, so it matches whether the error arrives bare or wrapped the way real file-write errors are, e.g. inside `*fs.PathError`), `Close` sets `limitReason = LimitReasonDiskFull` (`"disk_full"`) before returning the error. `WritePacket`'s own write path performs the identical ENOSPC check, covering the case where a packet's write happens to trigger the bufio buffer's internal flush.
 
 **A disk-full capture is never reported as a clean "completed".** In `httpserver.Server.finish`, a non-nil error from `state.writer.Close()` always sets `status = statusFailed`, and if `errors.Is(err, syscall.ENOSPC)` it also sets `reason = reasonDiskFull` — regardless of what reason originally triggered the stop. So a duration- or size-triggered stop that *also* hits ENOSPC during its finalizing flush is still reported `failed` / `disk_full`, overriding the triggering reason.
 
@@ -291,11 +297,11 @@ This section describes verified behavior in `internal/capture/writer.go` and `in
 
 ### Max-duration auto-stop lifecycle
 
-`HandleStart` arms `time.AfterFunc(time.Duration(maxDurationSeconds)*time.Second, ...)` immediately after publishing the capture as `s.currentCapture`, closing over that specific `*captureState` by pointer identity. On expiry it calls `s.finish("", state, reasonMaxDuration, nil)` — the same finalization path an explicit `POST /captures/{id}/stop` uses: cancel the capture's context (stopping the AF_PACKET read loop), close the writer (flushing and finalizing the PCAPNG file), and publish the terminal status under the capture's mutex. No caller-issued `:stop` is required; `GET /captures/{id}/status` reflects the stopped state and final counters as soon as the timer's `finish` call completes. Because the match is by pointer rather than by id, a stale timer belonging to an earlier capture can never terminate a later capture that happens to reuse the same id (see `TestStaleDurationTimerCannotKillASuccessor`). `Writer.WritePacket` also independently checks `elapsed >= maxDurationSeconds` on every packet it's asked to write (`LimitReasonDurationReached`), so an actively-receiving capture stops just as promptly on the packet path without waiting for the timer.
+`HandleStart` arms `time.AfterFunc(time.Duration(maxDurationSeconds)*time.Second, ...)` immediately after publishing the capture as `s.currentCapture`, closing over that specific `*captureState` by pointer identity. On expiry it calls `s.finish("", state, reasonMaxDuration, nil)` — the same finalization path an explicit `POST /captures/{id}/stop` uses: cancel the capture's context (stopping the AF_PACKET read loop), close the writer (flushing and finalizing the PCAPNG file), and publish the terminal status under the capture's mutex. No caller-issued `POST /captures/{id}/stop` is required; `GET /captures/{id}/status` reflects the stopped state and final counters as soon as the timer's `finish` call completes. Because the match is by pointer rather than by id, a stale timer belonging to an earlier capture can never terminate a later capture that happens to reuse the same id (see `TestStaleDurationTimerCannotKillASuccessor`). `Writer.WritePacket` also independently checks `elapsed >= maxDurationSeconds` on every packet it's asked to write (`LimitReasonDurationReached`), so an actively-receiving capture stops just as promptly on the packet path without waiting for the timer.
 
 ### Terminal states and stopping reasons
 
-Every capture that reaches a terminal state reports `status` (`completed` or `failed`) and `stoppingReason` via `GET /captures/{id}/status` and the `:stop` response:
+Every capture that reaches a terminal state reports `status` (`completed` or `failed`) and `stoppingReason` via `GET /captures/{id}/status` and the stop response:
 
 | `stoppingReason` | Meaning | `status` |
 |---|---|---|
