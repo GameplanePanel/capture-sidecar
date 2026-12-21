@@ -21,4 +21,4 @@ concurrency:
 
 jobs:
   ci:
-    uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@6d94bff6b879fc61b9fed28256e2ed4196c9b02a # master
+    uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@cc95364de8ef6452112edca063b94a0556617f2f # master
