@@ -37,6 +37,10 @@ type PacketWriter interface {
 // Ethernet frame including jumbo frames, i.e. no truncation in practice.
 const DefaultSnaplen uint32 = 65535
 
+// InterfaceName is the interface every capture reads: a pod has exactly one
+// pod-network interface. The PCAPNG interface block is written under this name.
+const InterfaceName = "eth0"
+
 // MaxCaptureDurationSeconds is the hard upper bound this writer accepts for
 // maxDurationSeconds. The sidecar is its own trust boundary — the API tier
 // caps requests far lower (1..3600) — and without a bound a caller-supplied
@@ -50,7 +54,7 @@ const MaxCaptureDurationSeconds int64 = 604800
 // Block excluding the packet data and its 4-byte alignment padding: a 28-byte
 // header (block type, block length, interface id, timestamp high/low, captured
 // length, original length) plus the 4-byte trailing block-length field.
-// Verified against github.com/gopacket/gopacket@v1.7.2/pcapgo/ngwrite.go
+// Verified against github.com/gopacket/gopacket@v1.8.1/pcapgo/ngwrite.go
 // (*NgWriter).WritePacketWithOptions, which writes w.buf[:28], the data, the
 // padding, then a 4-byte trailer.
 const epbFixedOverheadBytes int64 = 32
@@ -114,7 +118,8 @@ type Writer struct {
 // packet is truncated to it before being written. filterExpr is the BPF filter
 // expression the capture runs with: it is recorded in the file's single
 // interface block, so the file documents which traffic it does and does not
-// contain. It may be empty when no filter is in force.
+// contain. It may be empty when no filter is in force. When the header cannot
+// be written, the file is removed.
 func NewWriter(filePath string, maxDurationSeconds int64, maxSizeBytes int64, snaplen uint32, filterExpr string) (*Writer, error) {
 	if maxDurationSeconds <= 0 {
 		return nil, fmt.Errorf("maxDurationSeconds must be positive, got %d", maxDurationSeconds)
@@ -129,20 +134,21 @@ func NewWriter(filePath string, maxDurationSeconds int64, maxSizeBytes int64, sn
 		snaplen = DefaultSnaplen
 	}
 
-	// Create or truncate the capture file. filePath's only production caller
-	// (httpserver.Server.captureFilePath) already builds it from a
+	// Create or truncate the capture file. filePath has two production
+	// callers: httpserver.Server.captureFilePath, which builds it from a
 	// regex-validated capture id and re-verifies containment under its
-	// capture directory before this is ever reached (see that method's doc
-	// comment) - so there is no untrusted input reaching this open. Clean it
-	// again here regardless: NewWriter is this package's exported entry
-	// point, so it must not assume every future caller repeats that
-	// containment check, and a cleaned path also can't carry a redundant
-	// ".." that would otherwise resolve outside whatever directory the
-	// caller intended.
+	// capture directory (see that method's doc comment), and nodecapture's
+	// runCapture, whose id is validated by Config.Validate - so there is no
+	// untrusted input reaching this open. Clean it again here regardless:
+	// NewWriter is this package's exported entry point, so it must not assume
+	// every future caller repeats that containment check, and a cleaned path
+	// also can't carry a redundant ".." that would otherwise resolve outside
+	// whatever directory the caller intended.
 	// The file is created owner-only (0600) while the capture runs; callers
 	// widen the mode after finalizing if needed. O_NOFOLLOW means a symlink
 	// planted at the path is never followed.
-	file, err := os.OpenFile(filepath.Clean(filePath), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	path := filepath.Clean(filePath)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("create capture file %s: %w", filePath, err)
 	}
@@ -153,19 +159,23 @@ func NewWriter(filePath string, maxDurationSeconds int64, maxSizeBytes int64, sn
 	// interface of its own and any AddInterface call would then append a
 	// *second* block that no packet references, so the descriptive form is
 	// the only correct one here (verified against
-	// github.com/gopacket/gopacket@v1.7.2/pcapgo/ngwrite.go: NewNgWriter
+	// github.com/gopacket/gopacket@v1.8.1/pcapgo/ngwrite.go: NewNgWriter
 	// delegates to NewNgWriterInterface, which writes the section header and
 	// then adds the interface it is given).
 	counter := &countingWriter{w: file}
 	iface := pcapgo.NgInterface{
-		Name:       "eth0",
+		Name:       InterfaceName,
 		Filter:     filterExpr,
 		LinkType:   layers.LinkTypeEthernet,
 		SnapLength: snaplen,
 	}
 	ngWriter, err := pcapgo.NewNgWriterInterface(counter, iface, pcapgo.DefaultNgWriterOptions)
+	// A file without a complete header is not a capture; left behind it would
+	// count against the volume budget, and the HTTP server also drops the
+	// identity file a bound delete needs. Both failure paths below remove it.
 	if err != nil {
 		_ = file.Close()
+		_ = os.Remove(path)
 		return nil, fmt.Errorf("initialize PCAPNG writer: %w", err)
 	}
 
@@ -174,6 +184,7 @@ func NewWriter(filePath string, maxDurationSeconds int64, maxSizeBytes int64, sn
 	// like packet data does.
 	if err := ngWriter.Flush(); err != nil {
 		_ = file.Close()
+		_ = os.Remove(path)
 		return nil, fmt.Errorf("flush PCAPNG header: %w", err)
 	}
 

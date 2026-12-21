@@ -3,6 +3,7 @@
 package nodecapture
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,7 +25,6 @@ import (
 var identityPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,128}$`)
 var podPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var containerPattern = regexp.MustCompile(`^containerd://[0-9a-f]{64}$`)
-var capturePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // The separate artifact server reads finalized files through the dedicated PVC group.
 const artifactMode os.FileMode = 0o640
@@ -35,10 +36,13 @@ const (
 	maxSizeBytes       = 900 * 1024 * 1024
 )
 
+// procDir is where the host's processes are listed.
+const procDir = "/proc"
+
 const (
 	// captureInterface is the interface captured inside the target pod's
 	// network namespace: game pods have exactly one pod-network interface.
-	captureInterface = "eth0"
+	captureInterface = capture.InterfaceName
 
 	// identityCheckInterval is how often a running capture re-checks that the
 	// target process still belongs to the selected pod and container.
@@ -86,7 +90,7 @@ func (c Config) Validate() error {
 func (c Config) validIdentity() bool {
 	return identityPattern.MatchString(c.ServerUID) &&
 		identityPattern.MatchString(c.CaptureUID) &&
-		capturePattern.MatchString(c.CaptureID) &&
+		capturefile.ValidID(c.CaptureID) &&
 		podPattern.MatchString(c.PodUID) &&
 		containerPattern.MatchString(c.ContainerID) &&
 		c.Node != ""
@@ -130,9 +134,14 @@ func matchesCgroup(body, pod, id string) bool {
 
 // targetProcess pins one host process of the target container: its /proc
 // directory and its network namespace, kept open for the capture's lifetime.
+// The container's oldest process is pinned, which is its main process: a
+// short-lived exec probe or `kubectl exec` child would end the capture when it
+// exits. "PID 1" cannot identify it, because game pods share one PID namespace
+// whose PID 1 is the pause container.
 type targetProcess struct {
 	root      *os.Root
 	namespace *os.File
+	pid       string // host PID of the pinned process, for logs and tests
 	pod, id   string
 }
 
@@ -148,21 +157,74 @@ func (t *targetProcess) verify() error {
 	return nil
 }
 
-// findTarget scans /proc for a process of the configured container.
+// candidate is one process of the target container found by the /proc scan.
+type candidate struct {
+	pid   int
+	start uint64 // start time in clock ticks since boot
+	known bool   // whether start could be read
+}
+
+// compareCandidates orders processes with a known start time first, then by
+// start time, then by PID.
+func compareCandidates(a, b candidate) int {
+	if a.known != b.known {
+		if a.known {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.pid, b.pid))
+}
+
+// processStartTime returns field 22 of a /proc/<pid>/stat body, the process's
+// start time. The process controls its own name (field 2, in parentheses),
+// which may contain spaces and ')', so fields are counted after the last ')'.
+func processStartTime(stat string) (uint64, bool) {
+	const startIndex = 19 // field 3, the state, is index 0
+	end := strings.LastIndexByte(stat, ')')
+	if end < 0 {
+		return 0, false
+	}
+	fields := strings.Fields(stat[end+1:])
+	if len(fields) <= startIndex {
+		return 0, false
+	}
+	start, err := strconv.ParseUint(fields[startIndex], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return start, true
+}
+
+// findTarget pins the oldest process of the configured container found in
+// /proc; see findTargetIn.
 func findTarget(c Config) (*targetProcess, error) {
-	entries, err := os.ReadDir("/proc")
+	return findTargetIn(procDir, c)
+}
+
+// findTargetIn is findTarget on the given proc directory. It pins the matching
+// process with the earliest start time (lowest PID on a tie), which is the
+// container's main process: an exec probe or `kubectl exec` child always starts
+// later. The shared PID namespace of a game pod makes "PID 1" the pause
+// container, and the text order of /proc could pick a short-lived exec child.
+// Processes with an unreadable start time come last. A process that cannot be
+// pinned, for example because it exited, is skipped.
+func findTargetIn(dir string, c Config) (*targetProcess, error) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("read host processes: %w", err)
 	}
 	id := strings.TrimPrefix(c.ContainerID, "containerd://")
+	var candidates []candidate
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
 			continue
 		}
-		root, err := os.OpenRoot(filepath.Join("/proc", entry.Name()))
+		root, err := os.OpenRoot(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			continue
 		}
@@ -171,22 +233,61 @@ func findTarget(c Config) (*targetProcess, error) {
 			_ = root.Close()
 			continue
 		}
-		// /proc namespace descriptors are magic symlinks, so os.Root correctly
-		// refuses Open on them. Open through this already-verified numeric PID,
-		// then verify the pinned proc directory again before and after setns.
-		ns, err := os.Open(filepath.Join("/proc", entry.Name(), "ns/net"))
-		if err != nil {
-			_ = root.Close()
-			return nil, fmt.Errorf("open target network namespace: %w", err)
+		found := candidate{pid: pid}
+		if stat, err := root.ReadFile("stat"); err == nil {
+			found.start, found.known = processStartTime(string(stat))
 		}
-		t := &targetProcess{root: root, namespace: ns, pod: c.PodUID, id: id}
-		if err := t.verify(); err != nil {
-			t.close()
-			return nil, err
+		_ = root.Close()
+		candidates = append(candidates, found)
+	}
+	slices.SortFunc(candidates, compareCandidates)
+
+	var lastErr error
+	for _, found := range candidates {
+		t, err := pinTarget(dir, strconv.Itoa(found.pid), c, id)
+		if err != nil {
+			lastErr = err
+			continue
 		}
 		return t, nil
 	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("pin containerd target process: %w", lastErr)
+	}
 	return nil, errors.New("containerd target process not found on selected node")
+}
+
+// pinTarget opens the process's /proc directory and network namespace and
+// checks that it still belongs to the container.
+func pinTarget(dir, pid string, c Config, id string) (*targetProcess, error) {
+	root, err := os.OpenRoot(filepath.Join(dir, pid))
+	if err != nil {
+		return nil, fmt.Errorf("open target process: %w", err)
+	}
+	// The PID can have been reused since the scan.
+	body, err := root.ReadFile("cgroup")
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("read target cgroup: %w", err)
+	}
+	if !matchesCgroup(string(body), c.PodUID, id) {
+		_ = root.Close()
+		return nil, errors.New(msgIdentityChanged)
+	}
+	// /proc namespace descriptors are magic symlinks, so os.Root correctly
+	// refuses Open on them. Open through this already-verified numeric PID,
+	// then verify the pinned proc directory again before and after setns.
+	ns, err := os.Open(filepath.Clean(filepath.Join(dir, pid, "ns/net")))
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("open target network namespace: %w", err)
+	}
+	t := &targetProcess{root: root, namespace: ns, pid: pid, pod: c.PodUID, id: id}
+	if err := t.verify(); err != nil {
+		t.close()
+		return nil, fmt.Errorf("verify target process: %w", err)
+	}
+	return t, nil
 }
 
 // source opens the AF_PACKET source inside the target's network namespace,
