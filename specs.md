@@ -4,7 +4,7 @@
 
 **Status:** pre-v1 (Gameplane v0.6.3), implementation complete  
 **Module / command:** `github.com/GameplanePanel/gameplane/capture-sidecar`  
-**Dependencies (current):** stdlib + external libraries for packet capture and filtering (github.com/gopacket/gopacket, github.com/packetcap/go-pcap, golang.org/x/net, golang.org/x/sys); versions in `go.mod`
+**Dependencies (current):** stdlib + external libraries for packet capture and filtering (github.com/gopacket/gopacket, golang.org/x/net, golang.org/x/sys); versions in `go.mod`
 
 ## Purpose
 
@@ -37,7 +37,7 @@ per-server authorization and exact target selection.
 
 Optional packet capture sidecar injected into game pods to record network traffic for protocol reverse-engineering. The sidecar uses AF_PACKET live capture to collect packets matching a BPF filter expression, write them to a PCAPNG file on a pre-provisioned emptyDir volume, and expose a mTLS-authenticated HTTP control endpoint (`:9091`) for the operator and API to start/stop/monitor captures and download the resulting files.
 
-> **Current state:** Full implementation with AF_PACKET socket handling, PCAPNG writing, BPF filter compilation, mTLS authentication, and HTTP control endpoint. Real dependencies (gopacket, go-pcap) are pinned in go.mod. Unit tests for capture, filter, writer, and handlers are co-located with their implementations. TTL-based expiry reconciliation (`NetworkCaptureReconciler.expireCapture`, `operator/internal/controller/networkcapture_controller.go`) and the dashboard UI (`web/src/components/CaptureWidget.tsx`, `web/src/routes/tabs/settings/NetworkCapture.tsx`) are both implemented — see "Planned" below for the one remaining gap (F-190).
+> **Current state:** Full implementation with AF_PACKET socket handling, PCAPNG writing, BPF filter compilation, mTLS authentication, and HTTP control endpoint. Dependencies are pinned in go.mod. Unit tests for capture, filter, writer, and handlers are co-located with their implementations. TTL-based expiry reconciliation (`NetworkCaptureReconciler.expireCapture`, `operator/internal/controller/networkcapture_controller.go`) and the dashboard UI (`web/src/components/CaptureWidget.tsx`, `web/src/routes/tabs/settings/NetworkCapture.tsx`) are both implemented — see "Planned" below for the one remaining gap (F-190).
 
 ## Responsibilities (Design)
 
@@ -103,7 +103,9 @@ capture-sidecar/
 │   │   └── tls_rotation_test.go   # projected Secret rotation
 │   ├── capture/
 │   │   ├── afpacket.go            # AF_PACKET TPacket source, userspace BPF output guard, Capturer read loop
-│   │   ├── filter.go              # BPF filter compilation and validation via go-pcap
+│   │   ├── filter.go              # CompileFilter: validation entry point and structural checks
+│   │   ├── expression.go          # filter language parser
+│   │   ├── program.go             # conditions and their translation to BPF
 │   │   ├── writer.go              # PCAPNG writing via pcapgo.NgWriter; size/duration/disk-full limits
 │   │   └── *_test.go
 │   ├── capturefile/
@@ -134,7 +136,11 @@ All packages have co-located tests that run without root, `CAP_NET_RAW` or a rea
 
 **`internal/capture/afpacket.go`**: Establishes AF_PACKET socket via gopacket/afpacket.TPacket with MMap'd kernel buffers. Compiles the filter and prepares its BPF VM before opening the socket, retains kernel filtering, and checks every received frame against the same program before snaplen truncation or output. Reads packets via a bounded poll (250 ms) so context cancellation and Close stay responsive.
 
-**`internal/capture/filter.go`**: Compiles BPF filter expressions via github.com/packetcap/go-pcap/filter into bytecode instructions. Validates filter syntax before capture starts (defense-in-depth, complementing API-tier validation). Rejects the protocol and non-protocol qualifiers go-pcap parses but does not implement (`portrange`, `less`, `greater`, `broadcast`, `multicast`, and the unsupported protocol keywords), since go-pcap compiles them to a keep-everything program or silently reads them as a port test. A program with no reachable drop verdict (`canDrop`) is also rejected, as a structural backstop for any future qualifier go-pcap ignores inside an `or`.
+**`internal/capture/filter.go`**: `CompileFilter` parses a filter expression, compiles it to BPF instructions and refuses it before the capture starts when it is invalid (defense-in-depth, complementing API-tier validation). A program that tests nothing (`testsPacketContents`) or has no reachable drop verdict (`canDrop`) is also refused, as a structural backstop.
+
+**`internal/capture/expression.go`**: The parser for the filter language described under "Filtering Guarantee". It refuses every word it does not know instead of skipping it.
+
+**`internal/capture/program.go`**: Turns the parsed conditions into one BPF program. Conditions combine with `all`, `anyOf` and `negated`; the program is built from its end so that every jump target is known, and targets beyond the 255 instructions a conditional jump can skip go through an unconditional jump. A program over the kernel's 4096 instructions is refused.
 
 **`internal/capture/writer.go`**: Writes captured packets to PCAPNG files via gopacket/pcapgo.NgWriter. Enforces hard size and duration limits (stops immediately when either is reached). Detects disk-full conditions (`ENOSPC`) and stops the capture, marking it `failed`/`disk_full`; the partial file is kept and stays downloadable (see "Edge Cases" below). Produces valid PCAPNG files readable by `tcpdump`, Wireshark, and other third-party tools. The capture file is created with mode `0600` (owner-only) and opened with `O_NOFOLLOW`, so a symlink planted at the path is never followed; callers may widen the mode after finalization. A capture file whose header cannot be written is removed, not left behind.
 
@@ -151,8 +157,7 @@ All packages have co-located tests that run without root, `CAP_NET_RAW` or a rea
 The module declares the following external dependencies in `go.mod` (versions there):
 
 - `github.com/gopacket/gopacket` — AF_PACKET socket setup (afpacket package) and PCAPNG file writing (pcapgo package). `github.com/google/gopacket` is a different module path and is not used here (F-191).
-- `github.com/packetcap/go-pcap` — BPF filter compilation and validation
-- `golang.org/x/net` — BPF assembly and the userspace BPF VM
+- `golang.org/x/net` — BPF instructions, assembly and the userspace BPF VM
 - `golang.org/x/sys` — `setns` for the node worker
 
 The control server is served over mTLS via `ListenAndServeTLS` with client-certificate verification and never over plain HTTP: a plaintext listener would remove the sidecar's only authentication boundary (see the comment above `server.ListenAndServeTLS` in `cmd/main.go`).
@@ -224,7 +229,23 @@ The legacy `stop`, `status`, `file` and `DELETE` routes accept optional `X-Gamep
 - 0% of non-matching packets are included.
 - No post-processing or offline filtering.
 
-**Filter Compilation**: The sidecar compiles filter expressions locally using `github.com/packetcap/go-pcap/filter` (`capture.CompileFilter`). If compilation fails (defense-in-depth), the start request returns HTTP 400 with the error. An empty filter is refused with 400: only the control plane can build the default port filter.
+**Filter Compilation**: The sidecar compiles filter expressions itself (`capture.CompileFilter`). If compilation fails (defense-in-depth), the start request returns HTTP 400 with the error. An empty filter is refused with 400: only the control plane can build the default port filter.
+
+**Filter Language**: a subset of `pcap-filter(7)`, with the same meaning. Anything else is refused with 400, never ignored.
+
+| Form | Example |
+|---|---|
+| Protocol: `tcp`, `udp`, `ip`, `ip6`, `arp`, `rarp` | `udp` |
+| `[tcp\|udp] [direction] port N` | `tcp dst port 25565` |
+| `[ip\|ip6\|arp\|rarp] [direction] host ADDRESS` | `src host 192.168.1.5` |
+| `[ip\|ip6\|arp\|rarp] [direction] net NETWORK/BITS` | `net 10.0.0.0/8` |
+| `ether [direction] host MAC` | `ether host 00:01:02:03:04:05` |
+
+- A direction is `src`, `dst`, `src or dst` (the default) or `src and dst`. `host` can be left out after one: `src 192.168.1.5`.
+- Combine with `not` (`!`), `and` (`&&`), `or` (`||`) and parentheses. `not` binds tightest. `and` and `or` have equal precedence and group from the left: `a or b and c` means `(a or b) and c`.
+- A bare value repeats the qualifiers before it: `port 53 or 80`.
+- `port` without a protocol matches TCP, UDP and SCTP. `host` and `net` without one also match ARP and RARP for an IPv4 address.
+- Not supported: host and port names, `portrange`, `proto`, byte tests such as `tcp[13] = 2`, `icmp` and other protocols, `less`, `greater`, `broadcast` and `multicast`.
 
 ### Limits and Enforcement
 
@@ -361,7 +382,7 @@ go test -race ./...
 ### Key Test Cases
 
 - **AF_PACKET**: socket setup, filter application, packet reception, MMap'd buffer semantics.
-- **Filter Compilation**: valid filter acceptance, invalid filter rejection with syntax error. An empty filter is rejected with HTTP 400 (`filter is required: the control plane must supply the default port filter`) — the sidecar has no empty-filter fallback and never defaults to "no filter"; only the API tier materializes the default port-based filter before calling here (see "Packet Processing" note under Startup Flow and FR-003).
+- **Filter Compilation**: valid filter acceptance, invalid filter rejection with syntax error, and the exact packets each kind of filter records from a fixed set (exclusions, mixed `and`/`or`, long port lists). An empty filter is rejected with HTTP 400 (`filter is required: the control plane must supply the default port filter`) — the sidecar has no empty-filter fallback and never defaults to "no filter"; only the API tier materializes the default port-based filter before calling here (see "Packet Processing" note under Startup Flow and FR-003).
 - **PCAPNG Writer**: valid file creation and closure, size-limit auto-stop with clean finalization, duration-limit auto-stop, max-size enforcement (final file <= limit + one packet).
 - **mTLS**: valid certificate acceptance, invalid/expired certificate rejection, CA validation.
 - **HTTP Handlers**: start/stop/status/file happy paths, 400 on invalid filter, 409 on a concurrent capture, 404 on nonexistent capture, file download with correct headers and Range support.
