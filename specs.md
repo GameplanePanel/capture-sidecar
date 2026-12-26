@@ -2,11 +2,15 @@
 
 > This repository is checked out as the `capture-sidecar/` submodule of [GameplanePanel/Gameplane](https://github.com/GameplanePanel/Gameplane). Paths such as `docs/`, `operator/`, `api/`, `charts/` and `web/` below refer to that repository.
 
-**Status:** pre-v1 (Gameplane v0.6.3), implementation complete  
+**Status:** pre-v1 (Gameplane v0.6.4), implementation complete  
 **Module / command:** `github.com/GameplanePanel/gameplane/capture-sidecar`  
 **Dependencies (current):** stdlib + external libraries for packet capture and filtering (github.com/gopacket/gopacket, golang.org/x/net, golang.org/x/sys); versions in `go.mod`
 
 ## Purpose
+
+Optional packet capture sidecar injected into game pods to record network traffic for protocol reverse-engineering. The sidecar uses AF_PACKET live capture to collect packets matching a BPF filter expression, write them to a PCAPNG file on a pre-provisioned emptyDir volume, and expose a mTLS-authenticated HTTP control endpoint (`:9091`) for the operator and API to start/stop/monitor captures and download the resulting files.
+
+> **Current state:** Full implementation with AF_PACKET socket handling, PCAPNG writing, BPF filter compilation, mTLS authentication, and HTTP control endpoint. Dependencies are pinned in go.mod. Unit tests for capture, filter, writer, and handlers are co-located with their implementations. TTL-based expiry reconciliation (`NetworkCaptureReconciler.expireCapture`, `operator/internal/controller/networkcapture_controller.go`) and the dashboard UI (`web/src/components/CaptureWidget.tsx`, `web/src/routes/tabs/settings/NetworkCapture.tsx`) are part of Gameplane.
 
 ### Separate node diagnostic worker (#714)
 
@@ -34,10 +38,6 @@ operations. The controller removes the privileged Job/Pods before publishing
 completion. SIGTERM finalizes a partial capture; changed identity publishes a
 failed result. Host capability blast radius remains node-wide despite the
 per-server authorization and exact target selection.
-
-Optional packet capture sidecar injected into game pods to record network traffic for protocol reverse-engineering. The sidecar uses AF_PACKET live capture to collect packets matching a BPF filter expression, write them to a PCAPNG file on a pre-provisioned emptyDir volume, and expose a mTLS-authenticated HTTP control endpoint (`:9091`) for the operator and API to start/stop/monitor captures and download the resulting files.
-
-> **Current state:** Full implementation with AF_PACKET socket handling, PCAPNG writing, BPF filter compilation, mTLS authentication, and HTTP control endpoint. Dependencies are pinned in go.mod. Unit tests for capture, filter, writer, and handlers are co-located with their implementations. TTL-based expiry reconciliation (`NetworkCaptureReconciler.expireCapture`, `operator/internal/controller/networkcapture_controller.go`) and the dashboard UI (`web/src/components/CaptureWidget.tsx`, `web/src/routes/tabs/settings/NetworkCapture.tsx`) are both implemented — see "Planned" below for the one remaining gap (F-190).
 
 ## Responsibilities (Design)
 
@@ -191,7 +191,7 @@ All three paths are mounted from the pre-existing `agent-tls` Secret that every 
 
 ### Endpoints
 
-`contracts/capture-sidecar.md` (the original design contract) describes these routes with a `:start`/`:stop` colon-suffix form, matching the chi-style convention used elsewhere in this codebase. `net/http.ServeMux` (what `Routes` in `server.go` actually registers on) does not accept that form — a wildcard segment must be exactly `{name}` — so the routes below are the real, implemented paths (see the doc comment on `Server.Routes` for why this had to diverge from the contract):
+`specs/done_003-network-capture-sidecar/contracts/capture-sidecar.md` (the original design contract) describes these routes with a `:start`/`:stop` colon-suffix form, matching the chi-style convention used elsewhere in this codebase. `net/http.ServeMux` (what `Routes` in `server.go` actually registers on) does not accept that form — a wildcard segment must be exactly `{name}` — so the routes below are the real, implemented paths (see the doc comment on `Server.Routes` for why this had to diverge from the contract):
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
@@ -350,18 +350,6 @@ Every capture that reaches a terminal state reports `status` (`completed` or `fa
 
 7. **Sensitive data in captures**: Captured packets may contain player IP addresses, network timing, game commands, and in-band credentials (session tokens, server passwords). Access control (mTLS + RBAC at the API tier) and time-limited retention (the operator's TTL reconciliation) are the primary mitigations, not redaction or sanitization.
 
-## Implemented since the first release (F-190)
-
-Both items previously listed here as "planned" are implemented; kept as a section (rather than deleted) so a reader following an older link still lands somewhere useful.
-
-### TTL-based Expiry
-
-`NetworkCaptureReconciler` (`operator/internal/controller/networkcapture_controller.go`) reconciles the full Pending → Running → Completed/Failed → Expired lifecycle, including retention: `expireCapture` deletes the sidecar's backing file (best-effort) and the CR once `spec.ttlSecondsAfterFinished` elapses after completion. The API tier still validates and clamps TTL at CRD creation time, as before.
-
-### Dashboard UI
-
-`web/src/components/CaptureWidget.tsx` (a GameServer's Capture tab) and `web/src/routes/tabs/settings/NetworkCapture.tsx` (cluster-wide settings) implement starting, stopping, browsing, downloading, and deleting network captures.
-
 ## Testing & Coverage
 
 ### Coverage Gate
@@ -373,7 +361,7 @@ Both items previously listed here as "planned" are implemented; kept as a sectio
 
 ### Test Commands
 
-Run from this repository's root (CI runs the same through Gameplane's shared `go-component.yaml` workflow):
+CI runs this from the repository's root through Gameplane's shared `go-component.yaml` workflow; do not run it locally (see [`AGENTS.md`](AGENTS.md)):
 
 ```sh
 go test -race ./...
@@ -393,7 +381,7 @@ go test -race ./...
 
 ## References
 
-- **`contracts/capture-sidecar.md`** — HTTP endpoint contracts (request/response shapes, status codes, error messages).
+- **`specs/done_003-network-capture-sidecar/contracts/capture-sidecar.md`** — HTTP endpoint contracts (request/response shapes, status codes, error messages).
 - **`specs/done_003-network-capture-sidecar/spec.md`** — Feature specification (User Stories US1–US5, Functional Requirements FR-001–FR-012, Success Criteria SC-001–SC-008).
 - **`specs/done_003-network-capture-sidecar/data-model.md`** — NetworkCapture CRD design, status shape, lifecycle phases.
 - **`operator/internal/controller/gameserver_controller.go`** — pod template injection and ephemeral-container mechanics.

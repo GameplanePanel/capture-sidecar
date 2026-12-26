@@ -25,12 +25,14 @@ This is its own Go module, outside Gameplane's `go.work`:
 
 ```sh
 go build ./...          # inside a Gameplane checkout: GOWORK=off go build ./...
-go test -race ./...
 ```
 
+Tests and lint run in CI only, not locally (CI runs `go test -race ./...`).
+
 CI (`.github/workflows/ci.yaml`) runs Gameplane's shared `go-component.yaml`
-workflow: lint, race tests with the `.testcoverage.yml` gate, govulncheck and the
-image build. The image is built and published from the Gameplane repository root
+workflow: lint, race tests with the `.testcoverage.yml` gate, govulncheck, the
+image build and, on pull requests, Gameplane's kind e2e tests that a pointer bump
+would select. The image is built and published from the Gameplane repository root
 (`make image-capture-sidecar`), because the Dockerfile copies
 `capture-sidecar/...` from that build context. Contributor rules:
 [`AGENTS.md`](AGENTS.md).
