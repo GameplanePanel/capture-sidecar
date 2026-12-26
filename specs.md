@@ -99,6 +99,8 @@ capture-sidecar/
 ├── internal/
 │   ├── auth/
 │   │   ├── tls.go                 # mTLS server config, per-handshake certificate reload, client-cert middleware
+│   │   ├── caller.go              # role check of the caller (Gameplane spec 057)
+│   │   ├── caller_test.go
 │   │   ├── tls_test.go
 │   │   └── tls_rotation_test.go   # projected Secret rotation
 │   ├── capture/
@@ -148,7 +150,7 @@ All packages have co-located tests that run without root, `CAP_NET_RAW` or a rea
 
 **`internal/nodecapture/worker.go`**: The `--node-worker` mode described under "Separate node diagnostic worker". `Config.Validate` bounds a node capture to a 1024-byte filter, 1–3600 seconds and 1 byte–900 MiB. The result file's `status` is `completed` or `failed`, with fixed messages that never echo raw error text.
 
-**`internal/auth/tls.go`**: Validates mTLS certificates against the cluster CA certificate, reloading the serving pair and client CA on each handshake. The certificate reloader is an exact copy of Gameplane's `agent/internal/auth`; it is planned to move to a shared repository (Gameplane spec 051).
+**`internal/auth/tls.go`**: Validates mTLS certificates against the cluster CA certificate, reloading the serving pair and client CA on each handshake. `caller.go` adds the role check described under "Transport". The certificate reloader is an exact copy of Gameplane's `agent/internal/auth`; it is planned to move to a shared repository (Gameplane spec 051).
 
 **`cmd/main.go`**: Entry point; reads the environment variables and flags below; constructs the mTLS server; wires the routes (or the artifact routes) and starts listening on `0.0.0.0:9091`; on SIGTERM drains HTTP for up to 30 s, then finalizes any running capture.
 
@@ -166,11 +168,11 @@ The control server is served over mTLS via `ListenAndServeTLS` with client-certi
 
 ### Environment Variables
 
-- **`TLS_CERT_FILE`** (required): Path to the sidecar's mTLS server certificate (e.g., `/etc/tls/tls.crt`). Comes from the `agent-tls` Secret volume.
+- **`TLS_CERT_FILE`** (required): Path to the sidecar's mTLS server certificate (e.g., `/etc/tls/tls.crt`).
 - **`TLS_KEY_FILE`** (required): Path to the sidecar's mTLS server private key (e.g., `/etc/tls/tls.key`).
 - **`TLS_CA_FILE`** (required): Path to the cluster CA certificate for validating client mTLS certificates (e.g., `/etc/tls/ca.crt`).
 
-All three paths are mounted from the pre-existing `agent-tls` Secret that every game pod carries (no new Secret is created for capture).
+All three paths are mounted from one Secret that the operator issues: `<server>-capture-tls`, the sidecar's own certificate. In a game pod that an older Gameplane release started, they come from the agent's Secret (`agent-tls` volume) instead.
 
 - **`CAPTURE_VOLUME_BUDGET_BYTES`** (optional): Maximum total bytes of retained capture files plus a new capture's own `maxSizeBytes` that `HandleStart` will admit (F-187). Set by the operator's `buildCaptureEphemeralContainer` (`operator/internal/controller/gameserver_controller.go`), derived from the `captures` emptyDir's own `SizeLimit` with a 10% safety margin (`captureVolumeBudgetBytes`), so it can never drift from the volume the kubelet actually enforces. Unset, unparsable, `0` or negative falls back to the same 1Gi-minus-10%-margin default hardcoded in `cmd/main.go` (matches `charts/gameplane/values.yaml`'s documented 1 GiB volume limit); a set but invalid value also logs an error. The check cannot be turned off through this variable.
 - **`GAMEPLANE_SERVER_UID`** (optional): The GameServer UID this sidecar serves. Starts that carry a `serverUID` must match it, and the bound `/v1/targets` routes compare against it. Unset means bound starts and routes are refused.
@@ -186,6 +188,8 @@ All three paths are mounted from the pre-existing `agent-tls` Secret that every 
 **Listen Address**: `0.0.0.0:9091` (all pod network interfaces).
 
 **Transport**: TLS with mTLS. All endpoints require both the sidecar's server certificate and the client's certificate (API server connecting with its own certificate). The sidecar validates the client certificate against the cluster CA.
+
+**Who may call**: Gameplane's certificates name the part they belong to in one URI, `spiffe://gameplane.internal/ns/<namespace>/[server/<name>/]part/<role>`. When the sidecar's own certificate names a part, it uses TLS 1.3 only and refuses in the handshake every caller whose role is not `api`, `gateway` or `operator`. When its certificate names none, it was issued from the agent CA of an older release, and any client certificate of that CA is accepted as before. The certificate is read again for every handshake, so the change from one to the other needs no restart.
 
 **Port**: The existing `<gs>-agent` Kubernetes Service exposes this port numerically as target port 9091 (alongside the existing agent port). No separate Service or port declaration is needed.
 
