@@ -2,7 +2,7 @@
 
 > This repository is checked out as the `capture-sidecar/` submodule of [GameplanePanel/Gameplane](https://github.com/GameplanePanel/Gameplane). Paths such as `docs/`, `operator/`, `api/`, `charts/` and `web/` below refer to that repository.
 
-**Status:** pre-v1 (Gameplane v0.6.4), implementation complete  
+**Status:** pre-v1 (Gameplane v0.7.0), implementation complete  
 **Module / command:** `github.com/GameplanePanel/gameplane/capture-sidecar`  
 **Dependencies (current):** stdlib + external libraries for packet capture and filtering (github.com/gopacket/gopacket, golang.org/x/net, golang.org/x/sys); versions in `go.mod`
 
@@ -73,7 +73,7 @@ These are the responsibilities of the sidecar:
 8. Monitor disk space and gracefully stop a capture if the emptyDir volume fills (`ENOSPC` handling).
 8a. Refuse to *start* a capture that would push the volume's retained (not-yet-expired) files plus the new capture's own `maxSizeBytes` past a configured budget (507 Insufficient Storage), so retained files alone can never accumulate past the emptyDir's `SizeLimit` and trigger a kubelet eviction of the pod (F-187).
 
-    **Deleting a capture through the API frees its budget (F-261).** Local cleanup calls `DELETE /captures/{id}` directly over mTLS and retains its best-effort behavior if the sidecar is unreachable. Remote cleanup uses the gateway's server/capture UID-bound route. It must confirm sidecar cleanup before removing the CR; a failure retains the CR for retry. In either case the volume-budget check still counts any retained PCAP bytes and prevents new captures from exceeding the volume limit.
+    **Deleting a capture through the API frees its budget (F-261).** Local cleanup calls the server/capture UID-bound `DELETE` route (see Endpoints) directly over mTLS and retains its best-effort behavior if the sidecar is unreachable. Remote cleanup uses the gateway's server/capture UID-bound route. It must confirm sidecar cleanup before removing the CR; a failure retains the CR for retry. In either case the volume-budget check still counts any retained PCAP bytes and prevents new captures from exceeding the volume limit.
 9. Keep capture identity metadata beside the PCAP on the Pod's emptyDir. It survives a sidecar process restart, but not Pod deletion. In-memory status history is bounded and does not replace the durable identity check; the sidecar does not automatically retry captures after restarting.
 
 ## Non-goals / boundaries
@@ -199,7 +199,7 @@ All three paths are mounted from the pre-existing `agent-tls` Secret that every 
 | `/captures/{id}/stop` | POST | Stop a running capture; finalize and close the file |
 | `/captures/{id}/status` | GET | Poll capture status (running or completed) and stats |
 | `/captures/{id}/file` | GET | Download the completed PCAPNG file |
-| `/captures/{id}` | DELETE | Delete a finished capture's backing file (204 on success or if already absent, 409 if the capture is still running); called by the API's `captureDelete` handler (F-261) and by the operator's retention reconciler |
+| `/captures/{id}` | DELETE | Delete a finished capture's backing file (204 on success or if already absent, 409 if the capture is still running); Gameplane's API and operator delete through the UID-bound `/v1/targets` route below |
 | `/v1/targets/{serverUID}/captures/{id}/uids/{captureUID}/file` | GET | Download a finished capture bound to this GameServer and NetworkCapture UID (404 on any identity mismatch, 409 while running, 410 once the file is gone) |
 | `/v1/targets/{serverUID}/captures/{id}/uids/{captureUID}/file` | DELETE | Remove a bound capture's file and keep its identity as a tombstone (204, also on retries for the same UIDs; 409 while running; 410 only when both identity and file are absent) |
 | `/healthz` | GET | Liveness check; not wrapped in the mTLS middleware at the mux level, but unreachable without a client certificate regardless — see `HandleHealthz`'s doc comment (F-193). Nothing calls this route today, since ephemeral containers cannot be probed. |
