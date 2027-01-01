@@ -17,16 +17,17 @@ import (
 // ServerTLS builds a tls.Config enforcing client-cert verification
 // against the supplied CA bundle. Material is validated at startup and loaded
 // again for each new handshake so projected Secret renewal needs no rollout.
+// See guard for the check of the caller's role.
 // It advertises HTTP/2 and HTTP/1.1, matching the capture HTTP server. Callers
 // using other protocol policies must set NextProtos to their supported list.
 func ServerTLS(certFile, keyFile, clientCAFile string) (*tls.Config, error) {
 	paths := []string{certFile, keyFile, clientCAFile}
-	cfg, err := loadServerTLS(paths, os.ReadFile)
+	cfg, err := againIfMissing(func() (*tls.Config, error) { return loadServerTLS(paths, os.ReadFile) })
 	if err != nil {
 		return nil, err
 	}
 	cfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
-		current, err := loadServerTLS(paths, os.ReadFile)
+		current, err := againIfMissing(func() (*tls.Config, error) { return loadServerTLS(paths, os.ReadFile) })
 		if err != nil {
 			// Do not fall back to cached certificates or trust after bad rotation.
 			return nil, err
@@ -38,7 +39,8 @@ func ServerTLS(certFile, keyFile, clientCAFile string) (*tls.Config, error) {
 		next.Certificates = current.Certificates
 		next.ClientCAs = current.ClientCAs
 		next.ClientAuth = tls.RequireAndVerifyClientCert
-		next.MinVersion = max(next.MinVersion, tls.VersionTLS12)
+		next.MinVersion = max(next.MinVersion, current.MinVersion)
+		next.VerifyConnection = current.VerifyConnection
 		next.SessionTicketsDisabled = true
 		return next, nil
 	}
@@ -110,7 +112,7 @@ func loadServerTLS(paths []string, readFile func(string) ([]byte, error)) (*tls.
 			return nil, errors.New("client CA bundle contains no valid certs")
 		}
 	}
-	return &tls.Config{
+	config := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		ClientCAs:    pool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
@@ -121,7 +123,9 @@ func loadServerTLS(paths []string, readFile func(string) ([]byte, error)) (*tls.
 		// Every new connection must verify against the current client CA.
 		// TLS 1.2/1.3 session resumption would otherwise retain stale trust.
 		SessionTicketsDisabled: true,
-	}, nil
+	}
+	guard(config)
+	return config, nil
 }
 
 // Middleware returns an HTTP middleware that enforces mTLS validation.
