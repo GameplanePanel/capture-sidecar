@@ -2,7 +2,7 @@
 
 > This repository is checked out as the `capture-sidecar/` submodule of [GameplanePanel/Gameplane](https://github.com/GameplanePanel/Gameplane). Paths such as `docs/`, `operator/`, `api/`, `charts/` and `web/` below refer to that repository.
 
-**Status:** pre-v1 (Gameplane v0.7.0), implementation complete  
+**Status:** pre-v1 (Gameplane v0.7.1), implementation complete  
 **Module / command:** `github.com/GameplanePanel/gameplane/capture-sidecar`  
 **Dependencies (current):** stdlib + external libraries for packet capture and filtering (github.com/gopacket/gopacket, golang.org/x/net, golang.org/x/sys); versions in `go.mod`
 
@@ -13,6 +13,11 @@ Optional packet capture sidecar injected into game pods to record network traffi
 > **Current state:** Full implementation with AF_PACKET socket handling, PCAPNG writing, BPF filter compilation, mTLS authentication, and HTTP control endpoint. Dependencies are pinned in go.mod. Unit tests for capture, filter, writer, and handlers are co-located with their implementations. TTL-based expiry reconciliation (`NetworkCaptureReconciler.expireCapture`, `operator/internal/controller/networkcapture_controller.go`) and the dashboard UI (`web/src/components/CaptureWidget.tsx`, `web/src/routes/tabs/settings/NetworkCapture.tsx`) are part of Gameplane.
 
 ### Separate node diagnostic worker (#714)
+
+These workers need the add-on chart `gameplane-node-diagnostics` (it creates
+their namespace and the operator's rights there) and `capture.enabled=true` in
+the main chart; each server also needs an administrator's opt-in
+(`spec.capture.nodeDiagnostic`).
 
 The image also contains `/capture-tool` without file capabilities. Its
 `--node-worker` mode accepts only an operator-generated JSON identity tuple

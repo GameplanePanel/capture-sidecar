@@ -13,7 +13,9 @@ starts, stops and downloads captures through the API.
   budget (the operator expires old captures).
 - **Node diagnostic worker** (`/capture-tool --node-worker`): a separate,
   operator-created Job that enters one exact container's network namespace;
-  `--artifacts-only` serves the finished files without capture privileges.
+  `--artifacts-only` serves the finished files without capture privileges. It
+  needs the add-on chart `gameplane-node-diagnostics`, `capture.enabled=true` in
+  the main chart and an administrator's opt-in for each server.
 
 The full contract (endpoints, limits, identity checks, security boundary) is in
 [`specs.md`](specs.md); the threat model is in Gameplane's
